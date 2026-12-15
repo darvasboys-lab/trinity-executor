@@ -97,16 +97,19 @@ class DhanReader:
                        body=body, transport=self.transport)
 
     def funds(self):
+        self._verified = False
         data = self._read('GET','/fundlimit')
         if not isinstance(data,dict) or str(data.get('dhanClientId','')) != self.client_id:
             raise DhanError('account_identity_mismatch')
         available = number(data.get('availabelBalance',data.get('availableBalance')))
-        self._verified = True
         # Broker trading balance may include collateral. Never label it as
         # actual Trinity equity or assume that it is fully funded CNC cash.
-        return {'available_trading_balance':str(available),
+        result = {'available_trading_balance':str(available),
                 'withdrawable_balance':str(number(data['withdrawableBalance'])) if data.get('withdrawableBalance') is not None else None,
                 'collateral_amount':str(number(data['collateralAmount'])) if data.get('collateralAmount') is not None else None}
+
+        self._verified = True
+        return result
 
     def holdings(self):
         if not self._verified:
@@ -115,6 +118,10 @@ class DhanReader:
         if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):
             raise DhanError('unexpected_broker_response')
         # Keep raw broker quantities and segments; ownership is NOT inferred here.
+        if any(str(row[key]) != self.client_id for row in rows
+               for key in ('dhanClientId', 'clientId') if key in row):
+            self._verified = False
+            raise DhanError('account_identity_mismatch')
         return rows
 
     def positions(self):
@@ -123,6 +130,10 @@ class DhanReader:
         rows = self._read('GET','/positions')
         if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):
             raise DhanError('unexpected_broker_response')
+        if any(str(row[key]) != self.client_id for row in rows
+               for key in ('dhanClientId', 'clientId') if key in row):
+            self._verified = False
+            raise DhanError('account_identity_mismatch')
         return rows
 
     def ltp(self, ids):
