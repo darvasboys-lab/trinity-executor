@@ -1,0 +1,12 @@
+# Install only after explicit staging authorization. No catch-up submissions.
+[Unit]
+Description=Trinity Executor verification window (IST)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 15:10..35:00 Asia/Kolkata
+Persistent=false
+AccuracySec=1s
+Unit=trinity-executor-rehearsal.service
+
+[Install]
+WantedBy=timers.target

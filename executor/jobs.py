@@ -12,6 +12,8 @@ def main():
     parser.add_argument('job',choices=('refresh-tokens','refresh-master'))
     parser.add_argument('--root',type=Path,default=Path.home()/'Trinity'/'executor')
     args=parser.parse_args()
+    if (args.root/'DRY_RUN').exists():
+        parser.error('Dhan maintenance disabled in verification runtime')
     if args.job=='refresh-master':
         from .paths import private_directory
         private_directory(args.root)
@@ -261,6 +263,161 @@ class Operations:
         if a and a.get('provisional_fee_symbols'):lines.append('Provisional charges: '+', '.join(a['provisional_fee_symbols']))
         return self.deliver(('dry:' if dry_run else '')+'close:'+plan['trade_date'],'\n'.join(lines),now,resolve=resolve,send=send)
 
+
+# Phase 09: isolated verification path, deliberately no live broker or ledger.
+from datetime import date, time, timedelta, timezone
+from decimal import Decimal
+from copy import deepcopy
+
+
+def reviewed_sessions(path, year, expected_hash):
+    """Read a reviewed regular-session list; never infer weekdays as trading days."""
+    path=Path(path)
+    raw=path.read_bytes()
+    if not re.fullmatch(r'[a-f0-9]{64}',expected_hash) or sha256(raw).hexdigest()!=expected_hash:
+        raise ValueError('Calendar hash mismatch')
+    days=json.loads(raw)
+    if not isinstance(days,list) or not days or days!=sorted(set(days)):
+        raise ValueError('Invalid reviewed calendar')
+    for d in days:
+        parsed=date.fromisoformat(d)
+        if parsed.isoformat()!=d or parsed.year!=year or parsed.weekday()>=5:
+            raise ValueError('Invalid regular session')
+    return frozenset(days)
+
+
+def rehearsal_root(root, *, create=False):
+    """Explicit isolated location; a marker can only be created in an empty root."""
+    from .paths import initialize
+    root=Path(root).expanduser().absolute()
+    if root.name!='executor' or root.parent.name!='rehearsal' or root.parent.is_symlink() or root.is_symlink():
+        raise ValueError('Use a separate rehearsal/executor directory')
+    private_directory(root.parent)
+    marker=root/'DRY_RUN'
+    if create:
+        if root.exists() and any(root.iterdir()):raise ValueError('Rehearsal root must be empty')
+        initialize(root,('udit','aman'))
+        fd=__import__('os').open(marker,__import__('os').O_CREAT|__import__('os').O_EXCL|__import__('os').O_WRONLY,0o600)
+        with __import__('os').fdopen(fd,'w') as f:f.write('trinity-isolated-verification-v1\n')
+    private_directory(root);_check_file(marker)
+    if marker.read_text()!='trinity-isolated-verification-v1\n':raise ValueError('Invalid rehearsal marker')
+    return root
+
+
+class RehearsalBroker:
+    """Fake broker with restart-persistent receipts in the existing job_runs table.
+
+    No transport, credentials, broker URL or actual portfolio interface exists here.
+    """
+    def __init__(self, operations, clock):
+        self.ops=operations;self.user=operations.user;self.client_id='101' if self.user=='udit' else '202';self.clock=clock
+        rehearsal_root(operations.store.db.parent.parent.parent)
+
+    def _row(self,db,correlation):
+        row=db.execute("SELECT body FROM job_runs WHERE user=? AND key=? AND kind='fixture'",(self.user,'dry:broker:'+correlation)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def place(self, request):
+        if request['dhanClientId']!=self.client_id:raise ValueError('Foreign fake broker')
+        c=request['correlationId']; oid='FIXTURE-'+c
+        report=dict(client_id=self.client_id,correlation=c,order_id=oid,security_id=int(request['securityId']),side=request['transactionType'],quantity=request['quantity'],filled=0,status='OPEN',trades=[],limit=request['price'],cancel_calls=0,place_calls=1)
+        with self.ops.store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if self._row(db,c):raise ValueError('Duplicate fixture placement')
+            db.execute("INSERT INTO job_runs(user,key,kind,body,state,updated) VALUES(?,?,'fixture',?,'RECORDED',?)",(self.user,'dry:broker:'+c,json.dumps(report,sort_keys=True),stamp(self.clock())))
+        return oid
+
+    def lookup(self, correlation):
+        with self.ops.store._connection() as db:r=self._row(db,correlation)
+        if r is None:return None
+        # Fixture scenario: 60% SELL execution before cutoff, then another 10%
+        # after cutoff, with remainder confirmed cancelled at 15:30. BUY unfilled.
+        now=self.clock().astimezone(IST);current=now.time()
+        original=self.ops.store
+        with original._connection() as db:
+            row=db.execute('SELECT i.session_date FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE b.user=? AND b.correlation=?',(self.user,correlation)).fetchone()
+        if not row:raise ValueError('Missing fixture intent')
+        old=row[0]<now.date().isoformat()
+        price=int(Decimal(r['limit'])*100)
+        if r['side']=='SELL' and (old or current>=time(15,24)):
+            q=r['quantity']*60//100
+            late=r['quantity']*10//100 if old or current>=time(15,30) else 0
+            for qty,suffix in [(q,'1'),(late,'2')]:
+                if qty:r['trades'].append(dict(ref=correlation+'-'+suffix,quantity=qty,price_paise=price))
+            r['filled']=q+late
+        if r['filled']==r['quantity']:r['status']='FILLED'
+        elif r['cancel_calls'] and (old or current>=time(15,30)):r['status']='CANCELLED'
+        return {k:v for k,v in r.items() if k not in ('limit','cancel_calls','place_calls')}
+
+    def cancel(self, order_id):
+        c=order_id.removeprefix('FIXTURE-')
+        with self.ops.store._connection() as db:
+            db.execute('BEGIN IMMEDIATE');r=self._row(db,c)
+            if not r or r['order_id']!=order_id:raise ValueError('Unknown fixture order')
+            r['cancel_calls']+=1
+            db.execute('UPDATE job_runs SET body=? WHERE user=? AND key=?',(json.dumps(r,sort_keys=True),self.user,'dry:broker:'+c))
+        return True
+
+
+def fixture_inputs(user, session, prior, now, scenario):
+    """Synthetic sanitized fixture, NOT actual or recorded Dhan data."""
+    from .strategy import STRATEGY
+    from .tickets import Quote
+    from .instruments import Instrument
+    if scenario not in ('partial-sell','buy','no-signal'):raise ValueError('Unknown fixture')
+    held=[dict(symbol='FIXTUREA',sector='Fixture sector A',quantity=100,action='SELL')] if scenario=='partial-sell' else []
+    candidates=[dict(symbol='FIXTUREB',sector='Fixture sector B')] if scenario=='buy' else []
+    plan=dict(strategy=STRATEGY,signal_date=prior,trade_date=session,ledger_revision=1,cash_paise=70000000,funded=True,risk=dict(known=True,denominator=3),vacancies=3-len(held),holdings=held,buy_candidates=candidates)
+    instruments={s:Instrument(s,i,Decimal('0.10')) for i,s in enumerate(('FIXTUREA','FIXTUREB'),1)}
+    quotes={s:Quote(i,'NSE_EQ','Dhan','1000',now-timedelta(seconds=2),now-timedelta(seconds=1)) for i,s in enumerate(instruments,1)}
+    inputs=dict(instruments=instruments,quotes=quotes,max_quote_age_seconds=5,eligible_strategy_cash_paise=70000000,eligible_broker_cash_paise=60000000,reserved_buy_paise=0,open_buys={},open_sells=set(),verified_sellable={'FIXTUREA':100},fee_reserve=lambda side,sid,q,p:1000+q*10,observed_at=now)
+    return plan,inputs
+
+
+def rehearsal_tick(root, sessions, *, clock, scenarios, resolve=None, send=None):
+    """Single bounded scheduler tick. No Dhan calls or actual UserLedger writes.
+
+    Default sender is an isolated synthetic recipient; an operator may inject an
+    explicitly authorized private Telegram sender in staging, never via HTTP.
+    """
+    from .execution import ExecutionJournal, OfflineExecutor, OPEN
+    from .tickets import TicketConflict
+    root=rehearsal_root(root);now=clock().astimezone(IST)
+    day=now.date().isoformat();current=now.time()
+    if set(scenarios)!= {'udit','aman'}:raise ValueError('Both fixtures required')
+    if (resolve is None)!=(send is None):raise ValueError('Supply paired notification callbacks')
+    if send is None:
+        resolve=lambda u:'101' if u=='udit' else '202'
+        send=lambda chat,text:None  # fake delivery only, saved evidence in job_runs
+    valid=day in sessions;previous=max((d for d in sessions if d<day),default=None)
+    def run(user):
+        store=AccountStore(root,user);ops=Operations(store);j=ExecutionJournal(store)
+        b=RehearsalBroker(ops,clock)
+        e=OfflineExecutor(j,b,lambda u,event:ops.incomplete_sell(event,clock(),resolve=resolve,send=send,dry_run=True),clock)
+        def result(outcome,reason):
+            at=clock();ops.heartbeat(at,at+timedelta(minutes=2),job='verification',outcome=outcome)
+            return {'user':user,'reason':reason,'dry_run':True,'real_broker_calls':0,'orders':j.orders()}
+        try:
+            # Always reconcile overdue orders even if today's calendar is unavailable.
+            e.poll();e.cutoff()
+            if not valid or not previous:return result('FAILED','Session or prior reviewed date unavailable')
+            if time(15,10)<=current<time(15,20):
+                p,x=fixture_inputs(user,day,previous,now,scenarios[user]);view=j.prepare(p,now=now,settings_generation=j.context()['settings_generation'],**x)
+                ops.ticket_message(view,now,resolve=resolve,send=send,dry_run=True)
+            elif time(15,20)<=current<time(15,25):
+                # Never fabricate a missed 15:10 ticket, never approve via UI.
+                for t in j.view(now)['tickets']:
+                    if t['state'] not in ('PREVIEW','APPROVED') or j.context()['mode']!='Automatic':continue
+                    def load(u,d):return fixture_inputs(u,d,previous,clock(),scenarios[u])[0]
+                    def collect(u,p):return fixture_inputs(u,day,previous,clock(),scenarios[u])[1]
+                    try:e.submit_current(t['version'],load_current=load,collect_inputs=collect)
+                    except TicketConflict:continue
+            elif current>=time(15,30):
+                e.poll();e.cutoff();ops.closing_message(j.view(now),now,resolve=resolve,send=send,dry_run=True)
+            return result('OK','Verification only')
+        except Exception:
+            return result('FAILED','Rehearsal step unavailable')
+    with ThreadPoolExecutor(max_workers=2) as pool:return list(pool.map(run,('udit','aman')))
 
 if __name__=='__main__':
     main()

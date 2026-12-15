@@ -1,4 +1,4 @@
-"""Phase 08: private tickets, accounting and operations status; no broker mutation routes."""
+"""Phase 09: private tickets, accounting and operations status; no broker mutation routes."""
 import json
 import os
 import sqlite3
@@ -64,6 +64,8 @@ class Approval(BaseModel):
 def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clock=lambda: datetime.now(timezone.utc), auth_dir=None):
     app = FastAPI(title='Trinity Executor', version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
 
+    dry_run = root is not None and (Path(root) / "DRY_RUN").exists()
+
     @app.middleware('http')
     async def no_cache(request, call_next):
         response = await call_next(request)
@@ -93,11 +95,11 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
         observation=ops['observation']
         return {'user':user,**store.settings(),'product':'CNC','credentials_saved':store.has_credentials(),
                 'broker_connected':observation['connected'] if observation else None,
-                'operations':ops,'live_enabled':False}
+                'operations':ops,'live_enabled':False,'dry_run':dry_run}
 
     @app.get('/healthz')
     def health():
-        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '08'}
+        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '09'}
 
     @app.get(PREFIX + '/status')
     def get_status(request: Request):
@@ -107,6 +109,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
     @app.post(PREFIX + '/setup')
     def setup(request: Request, body: Setup):
         user, store = account(request, True)
+        if dry_run: raise HTTPException(409, 'Verification-only account')
         try:
             with store.credential_lock():
                 store.configure(mode=body.mode, capital_paise=body.capital_paise,
@@ -124,6 +127,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
     @app.post(PREFIX + '/test-dhan')
     def test_dhan(request: Request):
         user, store = account(request, True)
+        if dry_run: raise HTTPException(409, 'Verification-only account; no Dhan contact')
         try:
             return {'user': user, **test_connection(store)}
         except DhanError as exc:
@@ -135,13 +139,16 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
     def get_plan(request: Request):
         user, store = account(request)
         try:
-            return TicketJournal(store).view(clock())
+            view = TicketJournal(store).view(clock())
+            if dry_run: view.update(dry_run=True, actionable=False)
+            return view
         except (OSError, ValueError, sqlite3.Error):
             raise HTTPException(503, 'Private ticket plan unavailable') from None
 
     @app.post(PREFIX + '/approve')
     def approve(request: Request, body: Approval):
         user, store = account(request, True)
+        if dry_run: raise HTTPException(409, 'Verification tickets cannot be approved')
         try:
             return TicketJournal(store).approve(body.version, clock())
         except TicketConflict as exc:

@@ -1,0 +1,13 @@
+# Isolated verification only. No credentials, no real Dhan transport, no live ledger.
+[Unit]
+Description=Trinity Executor isolated verification tick
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@APP@
+ExecStart=@VENV@/bin/python scripts/rehearse.py --root @REHEARSAL_ROOT@ --calendar @CALENDAR@ --calendar-sha256 @CALENDAR_SHA256@
+UMask=0077
+TimeoutStartSec=50s
+NoNewPrivileges=true
+PrivateNetwork=true
