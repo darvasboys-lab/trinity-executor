@@ -295,6 +295,7 @@ def test_rehearsal_cli_forwards_recorded_provider(monkeypatch,tmp_path,capsys):
     path=Path(__file__).resolve().parents[1]/'scripts/rehearse.py';spec=importlib.util.spec_from_file_location('rehearse_fixture',path);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
     root=tmp_path/'rehearsal'/'executor';calls=[];provider=lambda *args:None
     monkeypatch.setattr(m,'rehearsal_root',lambda p:p)
+    monkeypatch.setattr(m,'bind_delivery_mode',lambda *a,**k:None)
     monkeypatch.setattr(m,'reviewed_sessions',lambda *args:frozenset({'2026-12-15'}))
     def capture(r,p,h,s):calls.append((r,p,h,s));return provider
     monkeypatch.setattr(m,'recorded_provider',capture)

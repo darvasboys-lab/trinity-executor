@@ -2,7 +2,7 @@
 
 Independent execution companion for an actual equity portfolio. Manual Approval is the default; Automatic and Paused are saved preferences. CNC delivery first; MTF is a later extension. No paper trading or model portfolio dependency.
 
-**Phase 09 offline source milestone.** Isolated synthetic DRY RUN scheduler, encrypted SQLite backup/restore utility and integrated regression evidence. See [Phase 09](docs/PHASE_09.md). No live broker mutation adapter, production account writes, installed timer or deployment. Actual scheduled staging acceptance is outstanding.
+**Phase 09 offline source milestone.** Isolated synthetic DRY RUN scheduler, encrypted SQLite backup/restore utility and integrated regression evidence. See [Phase 09](docs/PHASE_09.md) and the [final offline verification and staging procedure](docs/PHASE_09_COMPLETION.md). No live broker mutation adapter, production account writes, installed timer or deployment. Actual scheduled staging acceptance is outstanding.
 
 ## Local development (Python 3.11)
 

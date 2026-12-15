@@ -501,7 +501,9 @@ def rehearsal_tick(root, sessions, *, clock, scenarios, resolve=None, send=None,
         e=OfflineExecutor(j,b,lambda u,event:ops.incomplete_sell(event,clock(),resolve=resolve,send=send,dry_run=True),clock)
         def result(outcome,reason):
             at=clock();ops.heartbeat(at,at+timedelta(minutes=2),job='verification',outcome=outcome)
-            return {'user':user,'reason':reason,'dry_run':True,'real_broker_calls':0,'orders':j.orders()}
+            with store._connection() as db:
+                delivery_counts=dict(db.execute("SELECT state,COUNT(*) FROM job_runs WHERE user=? AND kind='delivery' AND key LIKE 'dry:%' GROUP BY state",(user,)))
+            return {'user':user,'reason':reason,'dry_run':True,'real_broker_calls':0,'orders':j.orders(),'delivery_counts':delivery_counts}
         try:
             # Always reconcile overdue orders even if today's calendar is unavailable.
             if current<time(15,25):e.poll()
