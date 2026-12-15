@@ -157,3 +157,19 @@ def test_product_is_private_and_mtf_never_live(env):
     assert result.json()['live_enabled'] is False
     assert client.get(PREFIX+'/status',headers=headers('aman')).json()['product']=='CNC'
     assert client.post(PREFIX+'/approve',headers=headers(),json={'version':'a'*64}).status_code==409
+
+
+@pytest.mark.parametrize('problem',['invalid_json','invalid_route','missing_key'])
+def test_broken_peer_route_does_not_block_setup(env,problem):
+    root,client=env
+    peer=AccountStore(root,'aman')
+    if problem=='missing_key':
+        peer.save_credentials(b'{"client_id":"202","access_token":"fixture"}')
+        peer.key.unlink()
+    else:
+        route=peer.db.parent/'route.local.json'
+        route.write_text('{broken' if problem=='invalid_json' else '{"mode":"unsupported"}')
+        route.chmod(0o600)
+    result=client.post(PREFIX+'/setup',headers=headers(),json={'credentials':{'client_id':'101','access_token':SECRET},'route':{'mode':'direct','expected_ip':'8.8.4.4'}})
+    assert result.status_code==200
+    assert result.json()['route']['expected_ip']=='8.8.4.4'

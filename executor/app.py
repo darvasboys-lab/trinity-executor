@@ -197,12 +197,15 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
                         other='aman' if user=='udit' else 'udit'
                         peer_db=store.db.parent.parent / other / 'executor.sqlite3'
                         if peer_db.exists() or peer_db.is_symlink():
-                            peer=AccountStore(Path(root),other)
-                            peer_config=json.loads(peer.load_credentials() or b'{}')
-                            if peer_config.get('client_id')==payload['client_id']:
-                                raise HTTPException(409, 'Client ID must be distinct for each account')
+                            try:
+                                peer=AccountStore(Path(root),other)
+                                peer_config=json.loads(peer.load_credentials() or b'{}')
+                                if peer_config.get('client_id')==payload['client_id']:
+                                    raise HTTPException(409, 'Client ID must be distinct for each account')
+                            except (OSError, ValueError, TypeError, AttributeError, InvalidToken, sqlite3.Error):
+                                pass  # an unreadable peer must not prevent independent setup
                         try:peer_route=load_account_route(store,other)
-                        except FileNotFoundError:peer_route=None
+                        except (FileNotFoundError, OSError, ValueError, TypeError, DhanError, InvalidToken, sqlite3.Error):peer_route=None
                         if peer_route and (peer_route.client_id==payload['client_id'] or (route and peer_route.expected_ip==route.expected_ip)):
                             raise HTTPException(409, 'Client ID and expected IP must be distinct')
                 store.configure(mode=body.mode, capital_paise=body.capital_paise, product=body.product,
