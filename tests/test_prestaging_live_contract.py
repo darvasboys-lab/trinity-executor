@@ -273,7 +273,8 @@ def test_authorized_runner_buy_timeout_reconcile_restart(authorized):
     assert reopened.orders()[0]['state']=='FILLED' and sum(m=='POST' for m,_ in calls)==1
 
 
-def test_verified_dhan_budget_and_actual_allocation_are_separate(ledgers,monkeypatch,tmp_path):
+@pytest.mark.parametrize('cmp,expected_tickets',[('100',3),('1000',0)])
+def test_verified_dhan_budget_and_actual_allocation_are_separate(ledgers,monkeypatch,tmp_path,cmp,expected_tickets):
     from executor.portfolio import PortfolioJournal, AccountingPending
     from executor import execution as exec_module
     from executor.tickets import collect_trinity_inputs
@@ -293,12 +294,12 @@ def test_verified_dhan_budget_and_actual_allocation_are_separate(ledgers,monkeyp
     assert eligible['eligible_strategy_cash_paise']==0 and eligible['proposed_allocation_paise']==97946
     assert j.ledger.snapshot()==before
     def quotes(symbols,clock):
-        return {s:dict(price='100',source='Yahoo Finance',quoteAt=(NOW-timedelta(seconds=2)).isoformat(),
+        return {s:dict(price=cmp,source='Yahoo Finance',quoteAt=(NOW-timedelta(seconds=2)).isoformat(),
                        receivedAt=(NOW-timedelta(seconds=1)).isoformat(),market_open=True) for s in symbols}
     x=collect_trinity_inputs(plan,master=MASTER,eligible=eligible,fee_reserve=cnc_fee_estimate,
                              clock=lambda:NOW,quote_fetch=quotes)
     view=j.prepare(plan,now=NOW,settings_generation=j.context()['settings_generation'],**x)
-    assert view['eligible_buy_cash_paise']==97946 and len(view['tickets'])==3
+    assert view['eligible_buy_cash_paise']==97946 and len(view['tickets'])==expected_tickets
     assert j.ledger.snapshot()==before
     with pytest.raises(AccountingPending):j.record_prepared_cash_allocation(NOW)
     assert j.ledger.snapshot()==before

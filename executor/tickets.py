@@ -163,6 +163,14 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
     sizing_equity=None if equity is None else equity+extra
     if allocation is not None and sizing_equity is not None:
         sizing_equity=min(sizing_equity,allocation)
+        # Size each slot against broker-backed equity, not an unfunded
+        # portion of recorded ledger cash. Existing marked holdings remain
+        # equity. Own reservations constrain remaining spend separately;
+        # do not subtract them twice from the per-slot sizing basis.
+        if eligible_strategy_cash_paise is not None and eligible_broker_cash_paise is not None:
+            backed_cash=min(sizing_cash,amount(eligible_strategy_cash_paise)+extra,
+                            max(0,amount(eligible_broker_cash_paise)-external))
+            sizing_equity=min(sizing_equity,equity-cash+backed_cash)
     if allocation is not None and available is not None and equity is not None:
         available=min(available,max(0,allocation-(equity-cash)-own_reserved))
     initial_available=available

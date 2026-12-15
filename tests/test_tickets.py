@@ -180,3 +180,19 @@ def test_launch_cash_external_reservation_not_deducted_twice():
     assert r['equity_paise']==0
     x['proposed_allocation_paise']=1500000
     with pytest.raises(ValueError):prepare_tickets(**x)
+
+
+def test_recorded_capital_larger_than_dhan_cash_sizes_all_three_fairly():
+    x=inputs();p=x['plan']
+    p.update(funded=True,cash_paise=2000000,holdings=[],vacancies=3,
+             buy_candidates=[dict(symbol=s,sector=k) for s,k in [('A','Auto'),('B','IT'),('C','Textile')]])
+    x.update(allocated_capital_paise=2000000,eligible_strategy_cash_paise=2000000,
+             eligible_broker_cash_paise=97946)
+    for s,q in list(x['quotes'].items()):
+        x['quotes'][s]=Quote(q.security_id,q.segment,q.source,'100',q.trade_at,q.received_at)
+    r=prepare_tickets(**x)
+    assert r['strategy_ledger_cash_paise']==2000000 and r['equity_paise']==2000000
+    assert r['eligible_buy_cash_paise']==r['sizing_equity_paise']==97946
+    assert len(r['tickets'])==3
+    assert all(v['effective_allocation_paise']==32648 for v in r['recommendations'])
+    assert all(t['quantity']==3 for t in r['tickets'])

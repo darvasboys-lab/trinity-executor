@@ -575,7 +575,9 @@ class PortfolioJournal(ExecutionJournal):
             if not cnc_authorization(self.store)['enabled']:
                 raise AccountingPending('Live cash allocation not authorized')
             view=self.view(now);increment=view.get('proposed_allocation_paise',0)
-            if not increment or not view['actionable'] or not any(t['side']=='BUY' and t['state'] in ('PREVIEW','APPROVED') for t in view['tickets']):
+            # Allocation is independent of whether a whole share is
+            # affordable. A valid current saved preparation is still required.
+            if not increment or view.get('reason') is not None or not view.get('observed_at'):
                 return False
             observed=datetime.fromisoformat(view['observed_at'])
             if not 0<=(now-observed).total_seconds()<=TRINITY_REFERENCE_MAX_AGE_SECONDS:
@@ -583,6 +585,7 @@ class PortfolioJournal(ExecutionJournal):
             snap=self.ledger.snapshot();cap=self.store.settings()['capital_paise']
             if (snap['revision']!=view['ledger_revision'] or type(cap) is not int
                     or increment>cap-snap['netCapital'] or increment>cap-snap['cash']
+                    or not view.get('accounting',{}).get('import_confirmed')
                     or self.ownership(snap)['pending_symbols']
                     or any(r['state'] in OPEN for r in self.orders())):
                 raise AccountingPending('Allocation or ledger changed; prepare again')
