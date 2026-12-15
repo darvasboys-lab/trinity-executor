@@ -1,0 +1,17 @@
+# Template only. Replace @USER@ and @HOME@ after verifying VM paths.
+# Do not install/enable as part of Phase 01 local build.
+[Unit]
+Description=Trinity Executor — independent foundation
+After=network.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@HOME@/Trinity/executor/app
+ExecStart=@HOME@/Trinity/executor/.venv/bin/python -m executor
+UMask=0077
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
