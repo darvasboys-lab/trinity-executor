@@ -78,15 +78,15 @@ def test_renew_and_separate_storage(tmp_path):
 
 
 HEADER='SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_SMST_SECURITY_ID,SEM_INSTRUMENT_NAME,SEM_TRADING_SYMBOL,SEM_TICK_SIZE,SEM_SERIES,SEM_LOT_UNITS\n'
-ROW='NSE,E,10,EQUITY,ABC,0.05,EQ,1\n'
+ROW='NSE,E,10,EQUITY,ABC,5,EQ,1\n'
 
 def test_exact_instrument_resolution():
-    master=parse_master(HEADER+ROW+'BSE,E,11,EQUITY,ABC,0.05,EQ,1\nNSE,D,12,FUTSTK,ABC,0.05,EQ,1\n')
+    master=parse_master(HEADER+ROW+'BSE,E,11,EQUITY,ABC,5,EQ,1\nNSE,D,12,FUTSTK,ABC,5,EQ,1\n')
     assert resolve(master,'abc').security_id==10
     assert resolve(master,'ABC').tick_size==Decimal('0.05')
     with pytest.raises(ValueError):
         resolve(master,'AB')
-    ambiguous=parse_master(HEADER+ROW+'NSE,E,11,EQUITY,ABC,0.01,EQ,1\n')
+    ambiguous=parse_master(HEADER+ROW+'NSE,E,11,EQUITY,ABC,1,EQ,1\n')
     with pytest.raises(ValueError):
         resolve(ambiguous,'ABC')
 

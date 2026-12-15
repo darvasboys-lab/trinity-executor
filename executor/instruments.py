@@ -34,7 +34,7 @@ def parse_master(text):
         symbol = row['SEM_TRADING_SYMBOL'].strip().upper()
         try:
             i = int(row['SEM_SMST_SECURITY_ID'])
-            tick = Decimal(row['SEM_TICK_SIZE'])
+            tick = Decimal(row['SEM_TICK_SIZE']) / 100  # Dhan master tick size is in paise
             lot = Decimal(row['SEM_LOT_UNITS'])
             if not symbol or i<=0 or not tick.is_finite() or tick<=0 or lot!=1:
                 raise ValueError

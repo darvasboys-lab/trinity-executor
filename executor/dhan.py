@@ -4,7 +4,6 @@ import hashlib
 import hmac
 import json
 import logging
-import math
 import struct
 import time
 from datetime import datetime, timezone
@@ -191,5 +190,5 @@ def test_connection(store,transport=None):
     reader = DhanReader(config,transport)
     funds = reader.funds()
     holdings = reader.holdings()
-    return {'connected':True,'funds':funds,'holding_count':len(holdings),
+    return {'connected':True,'checked_at':datetime.now(timezone.utc).isoformat(),'funds':funds,'holding_count':len(holdings),
             'expiry_time':config.get('expiry_time')}

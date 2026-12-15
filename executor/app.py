@@ -77,7 +77,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None):
             raise HTTPException(503, 'Private account storage unavailable') from None
 
     def status(user, store):
-        return {'user': user, **store.settings(), 'product': 'CNC', 'credentials_saved': store.has_credentials(), 'broker_connected': False}
+        return {'user': user, **store.settings(), 'product': 'CNC', 'credentials_saved': store.has_credentials(), 'broker_connected': None}
 
     @app.get('/healthz')
     def health():
