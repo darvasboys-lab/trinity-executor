@@ -163,5 +163,5 @@ def test_d_reviewed_capture_replays_verified_strategy_without_network(tmp_path,m
         assert all(r['reason']=='Verification only' and r['real_broker_calls']==0 for r in results)
     u=ExecutionJournal(AccountStore(root,'udit'));a=ExecutionJournal(AccountStore(root,'aman'))
     assert u.orders() and not a.orders()
-    assert all(Decimal(r['limit_price'])==Decimal('1006.10') and r['state']=='CANCELLED' for r in u.orders())
+    assert all(Decimal(r['limit_price'])==Decimal('1021.10') and r['state']=='CANCELLED' for r in u.orders())
     assert capture.read_bytes()==raw and not list(root.rglob('portfolio.sqlite3'))

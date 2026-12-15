@@ -166,8 +166,8 @@ def test_dhan_mock_http_contract_and_exact_numeric_price(env):
         calls.append((req.method,req.url.path))
         assert req.headers['access-token']=='fixture-only' and req.headers['client-id']=='101'
         if req.method=='POST':
-            p=json.loads(req.content,parse_float=Decimal);assert isinstance(p['price'],Decimal) and p['price']%Decimal('0.10')==0
-            saved.update(dhanClientId='101',correlationId=p['correlationId'],orderId='OID1',exchangeSegment='NSE_EQ',productType='CNC',orderType='LIMIT',validity='DAY',securityId=p['securityId'],transactionType='SELL',quantity=100)
+            p=json.loads(req.content,parse_float=Decimal);assert p['price']==0 and p['orderType']=='MARKET'
+            saved.update(dhanClientId='101',correlationId=p['correlationId'],orderId='OID1',exchangeSegment='NSE_EQ',productType='CNC',orderType='MARKET',validity='DAY',securityId=p['securityId'],transactionType='SELL',quantity=100)
             return httpx.Response(200,json={'orderId':'OID1','orderStatus':'PENDING'})
         if req.url.path.startswith('/v2/orders/external/'):
             assert req.url.path.endswith(saved['correlationId'])
@@ -200,7 +200,7 @@ def test_claimed_row_survives_other_preview_and_future_day(env):
     renewed=j.prepare(p,now=stamp,observed_at=stamp,settings_generation=j.context()['settings_generation'],**x)
     assert [q['symbol'] for q in renewed['tickets']]==['C'] and renewed['orders'][0]['state']=='ACK'
     assert j.orders()[0]['version']==t['version']
-    assert renewed['reserved_buy_paise']+t['quantity']*100500+t['fee_reserve_paise']<=60000000
+    assert renewed['reserved_buy_paise']+t['quantity']*102000+t['fee_reserve_paise']<=60000000
     # Rejected first BUY can be reconsidered only on a new verified session.
     corr=j.orders()[0]['correlation'];b.reports[corr]['status']='REJECTED';e.poll()
     day=NOW+timedelta(days=1);p.update(signal_date=NOW.date().isoformat(),trade_date=day.date().isoformat())

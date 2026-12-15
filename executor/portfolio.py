@@ -446,6 +446,32 @@ class PortfolioJournal(ExecutionJournal):
             unready.update(s for s in set(owned)|set(actual) if owned.get(s,0)!=actual.get(s,0))
         return {'owned':owned,'personal_imported':personal,'pending_symbols':sorted(unready),'provisional_fee_symbols':sorted(provisional)}
 
+    def closing_execution(self, order):
+        """Prove actual closure from linked, synced executions and effective ledger events.
+
+        Gross basis excludes fees and follows the ledger's proportional quantity
+        convention. No claim of closure for an unallocated or partially sold lot.
+        """
+        if order['user']!=self.user or order['side']!='SELL' or order['state']!='FILLED':return None
+        snap=self.ledger.snapshot();symbol=order['symbol']
+        if any(h['symbol']==symbol for h in snap['positions']):return None
+        with self.store._connection() as db:
+            allocated=db.execute("SELECT ledger_id,event FROM owned_lots WHERE user=? AND source_version=? AND kind='ORDER' AND synced=1",(self.user,order['version'])).fetchall()
+        ids={key for key,_ in allocated}
+        if None in ids or not ids or len(ids)!=len(allocated):return None
+        q=basis=removed=proceeds=filled=0;matched=set()
+        for row in snap['transactions']:
+            if row.get('symbol')!=symbol:continue
+            n=row['quantity'];price=row['price']
+            if row['type']=='buy':q+=n;basis+=n*price
+            elif row['type']=='sell':
+                if n>q or q<=0:return None
+                gross=(basis*n+q//2)//q;basis-=gross;q-=n
+                if row['id'] in ids:matched.add(row['id']);removed+=gross;proceeds+=n*price;filled+=n
+        if q or matched!=ids or filled!=order['quantity'] or filled!=order['filled']:return None
+        return dict(position_closed=True,open_quantity=0,filled=filled,trade_value_paise=proceeds,
+                    entry_price=format(Decimal(removed)/Decimal(filled)/100,'.2f'),gross_realized_paise=proceeds-removed)
+
     def eligibility(self, *, broker_cash, strategy_cash, broker_delivery, personal_quantity,
                     external_reserved=0, open_buys=None, open_sells=()):
         """Only normalized independently verified eligible cash/delivery evidence.

@@ -21,9 +21,11 @@ def payload(ticket, correlation, client_id, tick):
     q=ticket['quantity']
     if type(q) is not int or q<=0 or not client_id:
         raise ValueError('Invalid order terms')
-    price=validate_tick_price(ticket['limit_price'],tick)
+    kind='LIMIT' if ticket['side']=='BUY' else 'MARKET'
+    if ticket.get('order_type',kind)!=kind:raise ValueError('Unexpected order type')
+    price=validate_tick_price(ticket['limit_price'],tick) if kind=='LIMIT' else 0
     return dict(dhanClientId=client_id,correlationId=correlation,transactionType=ticket['side'],
-                exchangeSegment='NSE_EQ',productType='CNC',orderType='LIMIT',validity='DAY',
+                exchangeSegment='NSE_EQ',productType='CNC',orderType=kind,validity='DAY',
                 securityId=str(ticket['security_id']),quantity=q,price=price,afterMarketOrder=False)
 
 
@@ -38,8 +40,9 @@ class ExecutionJournal(TicketJournal):
                 cancel_state TEXT NOT NULL DEFAULT 'NONE', alert_sent INTEGER NOT NULL DEFAULT 0,
                 alert_error INTEGER NOT NULL DEFAULT 0, reason TEXT,
                 UNIQUE(user,order_id))''')
-            if "alert_body" not in {r[1] for r in db.execute("PRAGMA table_info(broker_orders)")}:
-                db.execute("ALTER TABLE broker_orders ADD COLUMN alert_body TEXT")
+            columns={r[1] for r in db.execute('PRAGMA table_info(broker_orders)')}
+            for name in ('alert_body','submitted_at'):
+                if name not in columns:db.execute('ALTER TABLE broker_orders ADD COLUMN '+name+' TEXT')
             db.execute('''CREATE TABLE IF NOT EXISTS fills (
                 user TEXT NOT NULL, trade_ref TEXT NOT NULL, version TEXT NOT NULL,
                 quantity INTEGER NOT NULL, price_paise INTEGER NOT NULL, body TEXT NOT NULL,
@@ -79,19 +82,19 @@ class ExecutionJournal(TicketJournal):
             if changed:
                 if not reprice:
                     raise TicketConflict('Material terms changed; refresh approval')
-                fixed=('user','strategy','signal_date','trade_date','symbol','sector','security_id','side','product','mode')
+                fixed=('user','strategy','signal_date','trade_date','symbol','sector','security_id','side','product','order_type','mode')
                 if any(fresh.get(k)!=ticket.get(k) for k in fixed):
                     raise TicketConflict('Material identity changed; refresh approval')
                 original=dict(ticket)
                 ticket=dict(fresh)
                 ticket.pop('version',None)
                 if mode=='Manual Approval':
-                    if abs(Decimal(ticket['limit_price'])/Decimal(original['limit_price'])-1)>Decimal('0.02'):
+                    if ticket['side']=='BUY' and abs(Decimal(ticket['limit_price'])/Decimal(original['limit_price'])-1)>Decimal('0.02'):
                         raise TicketConflict('Price moved more than 2%; refresh approval')
                     q=min(ticket['quantity'],original['quantity'])
                     if fee_reserve is None:
                         raise TicketConflict('Fee evidence unavailable')
-                    price=paise(ticket['limit_price'])
+                    price=paise(ticket['limit_price'] if ticket['side']=='BUY' else ticket['reference_cmp'])
                     if ticket['side']=='BUY':
                         from .tickets import affordable
                         q=min(q,affordable(cost,price,lambda n:fee_reserve('BUY',ticket['security_id'],n,price)))
@@ -127,11 +130,11 @@ class ExecutionJournal(TicketJournal):
 
     def orders(self):
         with self.store._connection() as db:
-            rows=db.execute('''SELECT i.version,i.body,i.state,b.correlation,b.client_id,b.order_id,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason,b.alert_body
+            rows=db.execute('''SELECT i.version,i.body,i.state,b.correlation,b.client_id,b.order_id,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason,b.alert_body,b.submitted_at
                 FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND b.user=?''',(self.user,self.user)).fetchall()
         return [{**json.loads(body),'version':v,'state':s,'correlation':c,'client_id':cid,'order_id':oid,
-                 'filled':n,'cancel_state':cs,'alert_sent':bool(a),'alert_error':bool(e),'reason':r,'alert_body':json.loads(ab) if ab else None}
-                for v,body,s,c,cid,oid,n,cs,a,e,r,ab in rows]
+                 'filled':n,'cancel_state':cs,'alert_sent':bool(a),'alert_error':bool(e),'reason':r,'alert_body':json.loads(ab) if ab else None,'submitted_at':sent}
+                for v,body,s,c,cid,oid,n,cs,a,e,r,ab,sent in rows]
 
     def acknowledge(self, version, order_id):
         if not isinstance(order_id,str) or not order_id:
@@ -198,7 +201,7 @@ class ExecutionJournal(TicketJournal):
                 ref,q,p=trade['ref'],trade['quantity'],trade['price_paise']
                 if not isinstance(ref,str) or not ref or ref in seen or type(q) is not int or q<=0 or type(p) is not int or p<=0:
                     raise ValueError('Invalid trade evidence')
-                if (t['side']=='BUY' and p>paise(t['limit_price'])) or (t['side']=='SELL' and p<paise(t['limit_price'])):
+                if (t['side']=='BUY' and p>paise(t['limit_price'])) or (t['side']=='SELL' and t.get('order_type','LIMIT')=='LIMIT' and p<paise(t['limit_price'])):
                     raise ValueError('Trade outside limit')
                 seen.add(ref);total+=q
                 body=json.dumps(trade,sort_keys=True,allow_nan=False)
@@ -246,10 +249,10 @@ class OfflineExecutor:
     normalized complete report or None, cancel(order_id)->bool acknowledgement.
     The fake transport must be explicitly injected. No live Dhan mutation adapter.
     """
-    def __init__(self,journal,broker,notify,clock):
+    def __init__(self,journal,broker,notify,clock,*,on_reapproval=None):
         if broker.user != journal.user:
             raise ValueError('Foreign account broker')
-        self.journal=journal;self.broker=broker;self.notify=notify;self.clock=clock
+        self.journal=journal;self.broker=broker;self.notify=notify;self.clock=clock;self.on_reapproval=on_reapproval
 
     def submit(self,version,fresh,*,tick,eligible_cash=None,sellable=None,deadline=None,reprice=False,fee_reserve=None):
         j=self.journal
@@ -263,9 +266,14 @@ class OfflineExecutor:
                 db.execute("UPDATE order_intents SET state='NOT_SENT',reserved_paise=0 WHERE user=? AND version=? AND state='CLAIMED'",(j.user,version))
                 db.execute("UPDATE broker_orders SET reason='Quote fetch expired before send',cancel_state='NOT_NEEDED' WHERE user=? AND version=?",(j.user,version))
             return
-        try:oid=self.broker.place(request);j.acknowledge(version,oid)
+        try:
+            oid=self.broker.place(request);j.acknowledge(version,oid)
         except DefiniteRejection:j.reject(version)
         except Exception:j.unknown(version);j.note(version,'Submission acceptance uncertain')
+        # Persist the actual attempt time after network I/O, never introduce an
+        # additional database wait between the final freshness check and send.
+        with j.store._connection() as db:
+            db.execute('UPDATE broker_orders SET submitted_at=? WHERE user=? AND version=?',(at.isoformat(),j.user,version))
 
     def poll(self):
         j=self.journal
@@ -366,9 +374,13 @@ class OfflineExecutor:
         used={fresh['symbol']}|({h['symbol'] for h in plan['holdings']} if fresh['side']=='BUY' else set())
         deadline=min([observed+timedelta(seconds=min(5,inputs['max_quote_age_seconds']))]+[inputs['quotes'][symbol].received_at+timedelta(seconds=min(5,inputs['max_quote_age_seconds'])) for symbol in used])
         if j._clock(self.clock())>deadline:raise TicketConflict('Execution quote fetch expired')
-        if saved['mode']=='Manual Approval' and abs(Decimal(fresh['limit_price'])/Decimal(saved['limit_price'])-1)>Decimal('0.02'):
+        if saved['mode']=='Manual Approval' and saved['side']=='BUY' and abs(Decimal(fresh['limit_price'])/Decimal(saved['limit_price'])-1)>Decimal('0.02'):
             # Replace the preview, not the claimed business intent; old approval is invalid.
-            j.prepare(original_plan,now=j._clock(self.clock()),observed_at=observed,settings_generation=j.context()['settings_generation'],**original_inputs)
+            updated=j.prepare(original_plan,now=j._clock(self.clock()),observed_at=observed,settings_generation=j.context()['settings_generation'],**original_inputs)
+            replacement=next((t for t in updated['tickets'] if t['symbol']==saved['symbol'] and t['side']=='BUY'),None)
+            if self.on_reapproval and replacement:
+                try:self.on_reapproval(saved,replacement,j._clock(self.clock()))
+                except Exception:pass
             raise TicketConflict('Price moved more than 2%; refresh approval')
         self.submit(version,fresh,tick=inputs['instruments'][fresh['symbol']].tick_size,
                     eligible_cash=eligible,sellable=inputs['verified_sellable'].get(fresh['symbol']),deadline=deadline,reprice=True,fee_reserve=inputs['fee_reserve'])
@@ -378,7 +390,7 @@ def order_json(request):
     """Serialize the validated price as an exact JSON number, not a binary float."""
     from decimal import Decimal
     price=Decimal(request['price'])
-    if not price.is_finite() or price<=0:
+    if not price.is_finite() or (request.get('orderType')=='MARKET' and price!=0) or (request.get('orderType')!='MARKET' and price<=0):
         raise ValueError('Invalid order price')
     body=json.dumps({k:v for k,v in request.items() if k!='price'},separators=(',',':'),allow_nan=False)
     return body[:-1]+',"price":'+format(price,'f')+'}'
@@ -423,7 +435,7 @@ class DhanOrderFixtureAdapter:
         if rows==[]:return None
         if not isinstance(rows,list) or len(rows)!=1:raise ValueError('Ambiguous correlation evidence')
         row=rows[0];oid=self._key(row['orderId'])
-        if row['dhanClientId']!=self.client_id or row['correlationId']!=corr or row['exchangeSegment']!='NSE_EQ' or row['productType']!='CNC' or row['orderType']!='LIMIT' or row['validity']!='DAY':
+        if row['dhanClientId']!=self.client_id or row['correlationId']!=corr or row['exchangeSegment']!='NSE_EQ' or row['productType']!='CNC' or row.get('transactionType') not in ('BUY','SELL') or row['orderType']!=('LIMIT' if row['transactionType']=='BUY' else 'MARKET') or row['validity']!='DAY':
             raise ValueError('Foreign or inconsistent order')
         status={'TRANSIT':'OPEN','PENDING':'OPEN','PART_TRADED':'OPEN','TRADED':'FILLED','CANCELLED':'CANCELLED','EXPIRED':'EXPIRED','REJECTED':'REJECTED'}.get(row.get('orderStatus'),'UNKNOWN')
         response=self._call('GET','/trades/'+oid);response.raise_for_status();trades=response.json()

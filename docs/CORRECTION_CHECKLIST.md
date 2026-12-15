@@ -84,3 +84,7 @@ Baseline `560859f`; findings originally from `4adc18b`. See [G01_G12_AUDIT_FIXES
 ### Phase 09 final offline development
 
 Baseline `79a5849`; see [PHASE_09_COMPLETION.md](PHASE_09_COMPLETION.md). Full evidence runner on Python 3.13.5 passed **277/277** tests, all 30 mapped offline case families and all 19 R/G correction families. Missing/failing/skipped evidence is rejected. Original JS, direct parity, UI fixture, HTTP smoke, timer-expression and compilation checks pass. Added read-only preflight for installed paths/schema and reviewed calendar hashes, historical recorded-input replay and separately bound private-delivery rehearsal. Mock receipts cannot be promoted to private delivery evidence. Phase 04 hashes and 12-module architecture preserved. Actual Python 3.11.18, real broker inputs/routes, scheduled private rehearsal, official calendar, browser and off-VM restoration remain unverified. All 30 cases remain partial for integrated release acceptance; 0/30 final accepted. Phase 10 locked. No production deployment or real orders.
+
+### Pre-staging Commit A
+
+See [PRESTAGING_COMMIT_A.md](PRESTAGING_COMMIT_A.md). BUY +2% LIMIT with tick/circuit handling, SELL MARKET, private HTML cards and UI. 291 Python tests passed, zero failures/skips, UI fixture, original signal, compileall and HTTP smoke passed. Offline only; Phase 10 locked and all 30 release acceptances pending.

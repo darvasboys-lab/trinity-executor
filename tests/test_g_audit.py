@@ -97,7 +97,7 @@ def test_g04_profile_verified_reads_independent_of_funds(funds_response):
 @pytest.mark.parametrize('status',[200,202])
 def test_g05_cancel_ack_and_unknown_status(env,status):
     _,j,_,_,_,_=env;t=ticket(j,'SELL')
-    order={'dhanClientId':'101','orderId':'OID','exchangeSegment':'NSE_EQ','productType':'CNC','orderType':'LIMIT','validity':'DAY','securityId':'1','transactionType':'SELL','quantity':100,'filledQty':0,'orderStatus':'NEW_VENDOR_STATE'}
+    order={'dhanClientId':'101','orderId':'OID','exchangeSegment':'NSE_EQ','productType':'CNC','orderType':'MARKET','validity':'DAY','securityId':'1','transactionType':'SELL','quantity':100,'filledQty':0,'orderStatus':'NEW_VENDOR_STATE'}
     def handler(req):
         if req.method=='POST':
             order['correlationId']=json.loads(req.content)['correlationId'];return httpx.Response(200,json={'orderId':'OID'})

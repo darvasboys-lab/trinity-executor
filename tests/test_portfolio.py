@@ -311,3 +311,13 @@ def test_existing_ledger_charges_not_replaced_by_unverified_estimate(ledgers):
     assert j.sync_pending()['pending']==['L1'] and j.ledger.snapshot()==before
     j.correct_fees('L1',200)
     assert j.sync_pending()['pending']==[] and j.ledger.snapshot()==before
+
+
+def test_market_sell_close_card_requires_synced_ledger(ledgers):
+    j=ledgers[3]['udit'];import_rows(j,[execution(qty=28,price=90000)],total={'A':28});j.sync_pending()
+    t=next_day_sell(j,'A',28);b,e=engine(j,SEND+timedelta(days=1));send(e,t,sellable=28)
+    stage_order(j,b,e,t,28,'SELL-CARD-28')
+    assert j.closing_execution(j.orders()[0]) is None
+    assert not j.sync_pending()['pending']
+    result=j.closing_execution(j.orders()[0]);assert result['position_closed'] and result['open_quantity']==0
+    assert result['entry_price']=='900.00' and result['gross_realized_paise']==280000 and result['filled']==28

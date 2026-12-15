@@ -31,17 +31,17 @@ def test_t03_actual_equity_and_two_buy_reservations():
     assert result['preview_only'] is True
     assert len(result['tickets'])==1
     t=result['tickets'][0]
-    assert t['quantity']==596 and Decimal(t['limit_price'])==Decimal('1005')
-    assert t['quantity']*100500+t['fee_reserve_paise']<=60000000
-    assert result['remaining_buy_cash_paise']==60000000-t['quantity']*100500-t['fee_reserve_paise']
+    assert t['quantity']==588 and Decimal(t['limit_price'])==Decimal('1020')
+    assert t['quantity']*102000+t['fee_reserve_paise']<=60000000
+    assert result['remaining_buy_cash_paise']==60000000-t['quantity']*102000-t['fee_reserve_paise']
     assert t['product']=='CNC' and t['side']=='BUY'
 
 
 def test_reduced_allocation_and_two_candidates_share_cash():
     x=inputs();x['plan']['risk']['denominator']=6
     result=prepare_tickets(**x);a,b=result['tickets']
-    assert a['quantity']*100500+a['fee_reserve_paise']<=50000000
-    assert sum(t['quantity']*100500+t['fee_reserve_paise'] for t in (a,b))<=60000000
+    assert a['quantity']*102000+a['fee_reserve_paise']<=50000000
+    assert sum(t['quantity']*102000+t['fee_reserve_paise'] for t in (a,b))<=60000000
     assert b['quantity']<a['quantity']
 
 
@@ -92,7 +92,7 @@ def test_missing_held_quote_prevents_buy_not_other_verified_sell():
 def test_tick_serialization_and_pause():
     x=inputs();q=x['quotes']['B'];x['quotes']['B']=Quote(q.security_id,q.segment,q.source,'1000.05',q.trade_at,q.received_at)
     t=prepare_tickets(**x)['tickets'][0]
-    assert Decimal(t['limit_price'])==Decimal('1005.10')
+    assert Decimal(t['limit_price'])==Decimal('1020.10')
     assert validate_tick_price(t['limit_price'],Decimal('0.10'))==t['limit_price']
     x['mode']='Paused';assert prepare_tickets(**x)['tickets']==[]
 

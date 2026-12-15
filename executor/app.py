@@ -16,7 +16,7 @@ from .account_store import AccountStore
 from .auth import SessionAuth
 from .dhan import DhanError, test_connection
 from .tickets import TicketJournal, TicketConflict
-from .jobs import Operations, pairing
+from .jobs import Operations, pairing, TelegramSender
 
 PREFIX = '/api/trinity-executor'
 
@@ -97,6 +97,16 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
                 'broker_connected':observation['connected'] if observation else None,
                 'operations':ops,'live_enabled':False,'dry_run':dry_run}
 
+    def settings_notice(store,before):
+        if dry_run:return
+        try:
+            ops=Operations(store);ops.settings_notice(before,store.settings(),clock())
+            # Operator opt-in only; no external notification in a default or
+            # verification app. A delivery failure never rolls back settings.
+            if auth_dir and os.environ.get('TRINITY_EXECUTOR_SEND_PRIVATE')=='1':
+                ops.flush_notices(clock(),resolve=lambda user:pairing(auth_dir,user),send=TelegramSender(os.environ.get('TRINITY_TELEGRAM_TOKEN','')))
+        except Exception:pass
+
     @app.get('/healthz')
     def health():
         return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '09'}
@@ -112,6 +122,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
         if dry_run: raise HTTPException(409, 'Verification-only account')
         try:
             with store.credential_lock():
+                before=store.settings()
                 payload=None
                 if body.credentials:
                     payload=body.credentials.payload()
@@ -124,12 +135,14 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
                     Operations(store).connection(clock(),connected=None,evidence={'reason':'Credentials updated; verify connection'},generation=TicketJournal(store).context()['settings_generation'])
         except (OSError, ValueError, sqlite3.Error):
             raise HTTPException(503, 'Unable to save private settings') from None
+        settings_notice(store,before)
         return status(user, store)
 
     @app.post(PREFIX + '/pause')
     def pause(request: Request, body: Pause):
         user, store = account(request, True)
-        store.set_pause(body.paused)
+        before=store.settings();store.set_pause(body.paused)
+        settings_notice(store,before)
         return status(user, store)
 
     @app.post(PREFIX + '/test-dhan')

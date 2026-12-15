@@ -20,6 +20,7 @@ class Quote:
     price: str
     trade_at: datetime | None
     received_at: datetime
+    upper_circuit: str | None = None
 
 
 def paise(value):
@@ -57,7 +58,7 @@ def verified_price(instrument, quote, now, max_age_seconds):
 
 def ticket_version(ticket):
     terms={k:ticket[k] for k in ('user','strategy','signal_date','trade_date','symbol','sector',
-           'security_id','side','product','quantity','limit_price','fee_reserve_paise')}
+           'security_id','side','product','quantity','limit_price','fee_reserve_paise','order_type','reference_cmp')}
     return sha256(json.dumps(terms,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
 
@@ -115,13 +116,22 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
         result=dict(user=user,strategy=STRATEGY,signal_date=plan['signal_date'],trade_date=plan['trade_date'],
                     symbol=item['symbol'],sector=item['sector'],security_id=instruments[item['symbol']].security_id,
                     side=side,product='CNC',quantity=quantity,limit_price=limit,fee_reserve_paise=fee,
+                    order_type='LIMIT' if side=='BUY' else 'MARKET',reference_cmp=format(prices[item['symbol']],'f'),
+                    exit_reason=item.get('reason') if side=='SELL' else None,
                     mode=mode,ledger_revision=plan['ledger_revision'])
         return {**result,'version':ticket_version(result)}
 
     def limit_for(s,side):
         inst=instruments[s]
-        v=prices[s]*(Decimal('1.005') if side=='BUY' else Decimal('0.995'))
-        return validate_tick_price(tick_price(v,inst.tick_size,side),inst.tick_size)
+        v=Decimal(tick_price(prices[s]*Decimal('1.02'),inst.tick_size,'BUY'))
+        upper=quotes[s].upper_circuit
+        if upper is not None:
+            cap=Decimal(str(upper))
+            if not cap.is_finite() or cap<=0 or cap<prices[s]:
+                raise ValueError('Invalid upper circuit evidence')
+            v=min(v,Decimal(tick_price(cap,inst.tick_size,'SELL')))
+            if v<prices[s]:raise ValueError('No valid marketable tick within upper circuit')
+        return validate_tick_price(format(v,'f'),inst.tick_size)
 
     if mode!='Paused':
         for h in held:
@@ -138,8 +148,7 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
             if q==0:
                 reasons[s]='No eligible strategy shares'
                 continue
-            limit=limit_for(s,'SELL')
-            tickets.append(make(h,'SELL',q,limit,amount(fee_reserve('SELL',instruments[s].security_id,q,paise(limit)))))
+            tickets.append(make(h,'SELL',q,None,amount(fee_reserve('SELL',instruments[s].security_id,q,paise(prices[s])))))
         slots=max(0,amount(plan['vacancies'])-sum(s not in symbols for s in open_buys))
         sectors.update(sector.casefold() for sector in open_buys.values())
         symbols.update(open_buys)
@@ -153,7 +162,10 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
                     or equity is None or available is None or s not in prices):
                 reasons[s]='Verified equity, eligible cash, risk or quote unavailable'
                 continue
-            limit=limit_for(s,'BUY');p=paise(limit);sid=instruments[s].security_id
+            try:limit=limit_for(s,'BUY')
+            except (ValueError,InvalidOperation):
+                reasons[s]='Invalid upper circuit or limit evidence';continue
+            p=paise(limit);sid=instruments[s].security_id
             budget=min(equity//denominator,available)
             q=affordable(budget,p,lambda n:fee_reserve('BUY',sid,n,p))
             if not q:
@@ -226,7 +238,7 @@ class TicketJournal:
         base = {'user':self.user,'trade_date':session,'mode':mode,'preview_only':True,
                 'tickets':[], 'reserved_buy_paise':0, 'actionable':False}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='broker_orders'").fetchone():
-            base['orders']=[dict(version=v,symbol=json.loads(raw)['symbol'],side=json.loads(raw)['side'],quantity=json.loads(raw)['quantity'],state=state,order_ref=oid or corr,filled=n,cancel_state=cs,alert_sent=bool(a),alert_error=bool(e),reason=r) for v,raw,state,oid,corr,n,cs,a,e,r in db.execute("SELECT i.version,i.body,i.state,b.order_id,b.correlation,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND (i.session_date=? OR i.state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING'))",(self.user,session))]
+            base['orders']=[dict(version=v,symbol=json.loads(raw)['symbol'],side=json.loads(raw)['side'],quantity=json.loads(raw)['quantity'],state=state,order_ref=oid or corr,filled=n,cancel_state=cs,alert_sent=bool(a),alert_error=bool(e),reason=r,order_type=json.loads(raw).get('order_type','LIMIT'),limit_price=json.loads(raw).get('limit_price'),reference_cmp=json.loads(raw).get('reference_cmp')) for v,raw,state,oid,corr,n,cs,a,e,r in db.execute("SELECT i.version,i.body,i.state,b.order_id,b.correlation,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND (i.session_date=? OR i.state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING'))",(self.user,session))]
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owned_lots'").fetchone():
             allocations=db.execute("SELECT kind,event,fee_final,synced FROM owned_lots WHERE user=? AND kind NOT IN ('PERSONAL','IMPORT_MANIFEST')",(self.user,)).fetchall()
             unallocated=db.execute('SELECT COUNT(*) FROM fills f LEFT JOIN owned_lots l ON f.user=l.user AND f.trade_ref=l.trade_ref WHERE f.user=? AND l.trade_ref IS NULL',(self.user,)).fetchone()[0]
@@ -340,11 +352,11 @@ class TicketJournal:
                 # recomputes final terms and applies the envelope transactionally.
                 if prev and mode=='Manual Approval' and prev[2]==generation and prev[4]=='APPROVED':
                     original=prev[3]
-                    fixed=('user','strategy','signal_date','trade_date','symbol','sector','security_id','side','product','mode','ledger_revision')
-                    drift=abs(Decimal(ticket['limit_price'])/Decimal(original['limit_price'])-1)
+                    fixed=('user','strategy','signal_date','trade_date','symbol','sector','security_id','side','product','order_type','mode','ledger_revision')
+                    drift=abs(Decimal(ticket['limit_price'])/Decimal(original['limit_price'])-1) if side=='BUY' and original.get('order_type')=='LIMIT' else Decimal(0)
                     proposed=ticket['quantity']*paise(ticket['limit_price'])+ticket['fee_reserve_paise'] if side=='BUY' else 0
                     original_cost=original['quantity']*paise(original['limit_price'])+original['fee_reserve_paise'] if side=='BUY' else 0
-                    if 0<drift<=Decimal('0.02') and original_cost-proposed<=slack and all(ticket.get(k)==original.get(k) for k in fixed):
+                    if drift<=Decimal('0.02') and original_cost-proposed<=slack and all(ticket.get(k)==original.get(k) for k in fixed):
                         slack-=original_cost-proposed
                         ticket=original;terms=original['terms_version']
                 same=prev and prev[2]==generation and prev[3]==ticket and prev[4] in ('PREVIEW','APPROVED')
@@ -424,7 +436,7 @@ def normalize_dhan_quotes(snapshot, instruments, *, trade_timezone):
             stamp=datetime.strptime(row['last_trade_time'],'%d/%m/%Y %H:%M:%S').replace(tzinfo=zone)
             price=Decimal(str(row['last_price']))
             if price.is_finite() and price>0:
-                out[symbol]=Quote(inst.security_id,'NSE_EQ','Dhan',format(price,'f'),stamp,received)
+                out[symbol]=Quote(inst.security_id,'NSE_EQ','Dhan',format(price,'f'),stamp,received,row.get('upper_circuit_limit'))
         except (KeyError,TypeError,ValueError,InvalidOperation):
             continue
     return out

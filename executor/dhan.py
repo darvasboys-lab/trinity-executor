@@ -101,7 +101,7 @@ class AccountRoute:
             raise DhanError('configured_account_identity_mismatch')
 
     def observation(self):
-        result = {'intended_egress':self.expected_ip,'observed_egress':None,
+        result = {'route_mode':self.mode,'intended_egress':self.expected_ip,'observed_egress':None,
                   'egress_checked_at':datetime.now(timezone.utc).isoformat(),
                   'broker_ip_registration_verified':None,'funds_identity_verified':None}
         try:
@@ -349,7 +349,12 @@ class DhanReader:
                     value=number(row.get('last_price'))
                     stamp=row.get('last_trade_time')
                     if value>0 and isinstance(stamp,str) and stamp:
-                        out[str(i)]={'last_price':str(value),'last_trade_time':stamp}
+                        clean={'last_price':str(value),'last_trade_time':stamp}
+                        if row.get('upper_circuit_limit') is not None:
+                            cap=number(row['upper_circuit_limit'])
+                            if cap<=0:continue
+                            clean['upper_circuit_limit']=str(cap)
+                        out[str(i)]=clean
                 except DhanError:
                     continue
             return {'segment':'NSE_EQ','quotes':out,'received_at':received}
@@ -409,7 +414,7 @@ def refresh_token(store, transport=None, *, observe=True):
                     evidence['egress_warning']=exc.code
                     if exc.code!='egress_observation_failed':
                         raise
-            DhanReader(new,route).funds()
+            evidence['funds']=DhanReader(new,route).funds()
             evidence['funds_identity_verified'] = True
             return {'connected':True,'expiry_time':new.get('expiry_time'),**evidence}
         except DhanError as exc:
