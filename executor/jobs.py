@@ -821,8 +821,10 @@ def authorized_cnc_job(journal, broker, job, *, clock, sessions, load_current=No
     """
     from .execution import DhanLiveOrderAdapter, OfflineExecutor
     from .tickets import TicketConflict
-    if not isinstance(broker,DhanLiveOrderAdapter) or not broker._mutation_allowed():
+    if not isinstance(broker,DhanLiveOrderAdapter) or not (broker._mutation_allowed() or
+            (job=='cutoff' and broker._cleanup_allowed())):
         raise PermissionError('PHASE_09_HARD_LOCK')
+    broker.verify_egress()
     ops=Operations(journal.store);dry=broker.fixture_release is not None
     def notify(user,event):
         if user!=journal.user or send is None:raise ValueError('Private delivery unavailable')
@@ -860,7 +862,7 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
     eligible/manual-approved counts without claiming or sending any order.
     Existing pending order evidence remains visible, never falsely cancelled.
     """
-    from .execution import ExecutionJournal, OPEN, phase10_authorization
+    from .execution import ExecutionJournal, OPEN, phase10_authorization, cleanup_authorized
     root=store.db.parent.parent.parent
     if (root/'DRY_RUN').exists() or root.parent.name=='rehearsal':raise ValueError('Production job cannot use rehearsal runtime')
     now=clock().astimezone(IST);day=now.date().isoformat();t=now.time()
@@ -871,8 +873,8 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
         if job=='prepare':
             if day not in sessions or not time(15,10)<=t<time(15,20) or prepare is None:raise ValueError('No verified preparation window/evidence')
             view=prepare(store);result['tickets']=len(view['tickets'])
-            if send is not None:ops.ticket_message(view,clock(),resolve=resolve,send=send,dry_run=True)
-            outcome,reason='OK','Prepared private preview; live locked'
+            if send is not None:ops.ticket_message(view,clock(),resolve=resolve,send=send,dry_run=not enabled)
+            outcome,reason='OK','Prepared private preview' if enabled else 'Prepared private preview; live locked'
         elif job=='execute':
             if day not in sessions or not time(15,20)<=t<time(15,25):raise ValueError('No verified execution window')
             result['eligible_tickets']=len(execution_candidates(journal,now))
@@ -883,7 +885,7 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
             orders=[r for r in journal.orders() if r['trade_date']<day or (r['trade_date']==day and t>=time(15,25))]
             result['open_orders']=sum(r['state'] in OPEN for r in orders)
             result['incomplete_sells']=sum(r['side']=='SELL' and r['filled']<r['quantity'] and r['state']!='NOT_SENT' for r in orders)
-            if enabled and live_runner is not None:
+            if (enabled or cleanup_authorized(store)) and live_runner is not None:
                 entered=True;result.update(live_runner(store,job));outcome,reason='OK','Authorized cutoff lifecycle checked'
             else:reason='LOCKED: verify pending broker orders independently'
         elif job=='reconcile':
@@ -975,10 +977,10 @@ def production_cli(args):
             eligibility=lambda user,plan,reader:eligibility_for(p,master,plan,reader,data),
             fee_reserve=cnc_fee_estimate,clock=clock)
     def live_runner(store,job):
-        from .execution import DhanLiveOrderAdapter,ExecutionJournal,cnc_authorization
+        from .execution import DhanLiveOrderAdapter,ExecutionJournal,cnc_authorization,cleanup_authorized
         from .trinity_source import load_plan
-        # Defense in depth: no adapter construction for default-locked accounts.
-        if not cnc_authorization(store)['enabled']:raise PermissionError('PHASE_09_HARD_LOCK')
+        if not (cnc_authorization(store)['enabled'] or (job=='cutoff' and cleanup_authorized(store))):
+            raise PermissionError('PHASE_09_HARD_LOCK')
         adapter=DhanLiveOrderAdapter(store)
         if job=='cutoff':
             return authorized_cnc_job(ExecutionJournal(store),adapter,job,clock=clock,sessions=sessions,resolve=resolve,send=send)
@@ -1030,7 +1032,13 @@ def production_cli(args):
     if args.send_private:
         send=TelegramSender(os.environ.get('TRINITY_TELEGRAM_TOKEN',''));resolve=lambda user:pairing(args.auth_dir,user)
     def run(user):
-        try:return production_job(AccountStore(args.root,user),args.job,clock=clock,sessions=sessions,prepare=prepare,reconcile=reconcile,maintain=maintain,resolve=resolve,send=send,live_runner=live_runner)
+        try:
+            store=AccountStore(args.root,user)
+            if not store.has_credentials():
+                from .execution import ExecutionJournal,OPEN
+                if not any(r['state'] in OPEN for r in ExecutionJournal(store).orders()):
+                    return {'user':user,'job':args.job,'outcome':'NOT_CONFIGURED','reason':'Account not onboarded','live_enabled':False,'real_order_mutations':0}
+            return production_job(store,args.job,clock=clock,sessions=sessions,prepare=prepare,reconcile=reconcile,maintain=maintain,resolve=resolve,send=send,live_runner=live_runner)
         except Exception:return {'user':user,'job':args.job,'outcome':'FAILED','reason':'Private account unavailable','live_enabled':False,'real_order_mutations':0}
     with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(run,('udit','aman')))
     if args.job=='maintenance' and time(17)<=clock().astimezone(IST).time()<time(18):
@@ -1040,11 +1048,11 @@ def production_cli(args):
         for result in results:
             health=result.pop('_health',None)
             if health is not None:
-                try:Operations(AccountStore(args.root,result['user'])).health_message(clock(),evidence=health,sessions=sessions,master_ok=master_ok,resolve=resolve,send=send,dry_run=True)
+                try:Operations(AccountStore(args.root,result['user'])).health_message(clock(),evidence=health,sessions=sessions,master_ok=master_ok,resolve=resolve,send=send,dry_run=not result['live_enabled'])
                 except Exception:pass
     # Omit execution references and private details from scheduler logs.
     print(json.dumps([{k:v for k,v in r.items() if k not in ('pending','pending_evidence','_health')} for r in results],sort_keys=True))
-    if any(r['outcome']!='OK' for r in results):raise SystemExit(1)
+    if any(r['outcome'] not in ('OK','NOT_CONFIGURED') for r in results):raise SystemExit(1)
 
 
 if __name__=='__main__':

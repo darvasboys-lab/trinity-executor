@@ -12,4 +12,4 @@ EnvironmentFile=@PRIVATE_ENV@
 ExecStart=@VENV@/bin/python -m executor.jobs reconcile --root @RUNTIME_ROOT@ --active-app @ACTIVE_APP@ --accounts @ACCOUNTS_DIR@ --auth-dir @AUTH_DIR@ $TRINITY_REVIEWED_CALENDAR_ARGS --trade-timezone $TRINITY_TRADE_TIMEZONE $TRINITY_NOTIFICATION_ARGS
 UMask=0077
 NoNewPrivileges=true
-TimeoutStartSec=55s
+TimeoutStartSec=180s

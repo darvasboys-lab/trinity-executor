@@ -135,6 +135,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
         authorization=cnc_authorization(store)
         return {'user':user,**store.settings(),'route':route_status,'product':store.product_mode(),'credentials_saved':store.has_credentials(), 'credential_status': credential_status,
                 'broker_connected':observation['connected'] if observation else None,
+                 'broker_status':'CONNECTED' if observation and observation['connected'] is True else 'FAILED' if observation and observation['connected'] is False else 'NOT_OBSERVED' if store.has_credentials() else 'NOT_CONFIGURED',
                 'operations':ops,'live_enabled':authorization['enabled'],'live_authorization':authorization,'dry_run':dry_run}
 
     def settings_notice(store,before):
@@ -144,7 +145,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
             # Operator opt-in only; no external notification in a default or
             # verification app. A delivery failure never rolls back settings.
             if auth_dir and os.environ.get('TRINITY_EXECUTOR_SEND_PRIVATE')=='1':
-                ops.flush_notices(clock(),resolve=lambda user:pairing(auth_dir,user),send=TelegramSender(os.environ.get('TRINITY_TELEGRAM_TOKEN','')),dry_run=True)
+                ops.flush_notices(clock(),resolve=lambda user:pairing(auth_dir,user),send=TelegramSender(os.environ.get('TRINITY_TELEGRAM_TOKEN','')),dry_run=not cnc_authorization(store)['enabled'])
         except Exception:pass
 
     @app.get('/healthz')

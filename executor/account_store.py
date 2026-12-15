@@ -1,6 +1,7 @@
 """Private account settings and encrypted credentials."""
 import os
 import fcntl
+import json
 import re
 import sqlite3
 import stat
@@ -147,7 +148,23 @@ class AccountStore:
         with self._connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
             old_mode,old_capital,old_product=conn.execute('SELECT mode,capital_paise,product_mode FROM preferences WHERE id=1').fetchone()
-            if (mode is not None and mode!=old_mode) or (capital_paise is not None and capital_paise!=old_capital) or (product is not None and product!=old_product):
+            # Invalidate approvals on identity/route change, not token renewal.
+            changed_identity=False
+            if credentials is not None:
+                row=conn.execute('SELECT ciphertext FROM secrets WHERE id=1').fetchone()
+                def binding(raw):
+                    try:
+                        cfg=json.loads(raw)
+                        if isinstance(cfg,dict):
+                            return tuple(cfg.get(k) for k in ('client_id','route','proxy_username','proxy_password'))
+                    except (ValueError,TypeError,UnicodeError):pass
+                    return None
+                previous=binding(self._cipher().decrypt(row[0])) if row else None
+                changed_identity=previous!=binding(credentials)
+                if changed_identity and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='broker_orders'").fetchone():
+                    if conn.execute("SELECT 1 FROM broker_orders b JOIN order_intents i ON b.user=i.user AND b.version=i.version WHERE i.state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING') LIMIT 1").fetchone():
+                        raise ValueError('Resolve open orders before changing account route or identity')
+            if changed_identity or (mode is not None and mode!=old_mode) or (capital_paise is not None and capital_paise!=old_capital) or (product is not None and product!=old_product):
                 conn.execute('UPDATE preferences SET settings_generation=settings_generation+1 WHERE id=1')
             if mode == 'Paused':
                 conn.execute("UPDATE preferences SET resume_mode=CASE WHEN mode='Paused' THEN resume_mode ELSE mode END, mode='Paused' WHERE id=1")

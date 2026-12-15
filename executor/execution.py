@@ -84,11 +84,25 @@ def cnc_authorization(store, *, fixture_release=None):
                 marker=root/'DRY_RUN';_check_file(marker)
                 enabled=(root.parent.name=='rehearsal' and marker.read_text()=='trinity-isolated-verification-v1\n' and data['release_sha']==fixture_release)
             else:
-                enabled=bool(not rehearsal and store.product_mode()=='CNC' and LIVE_CNC_RELEASE and data['release_sha']==LIVE_CNC_RELEASE)
+                enabled=bool(not rehearsal and LIVE_CNC_RELEASE and store.product_mode()=='CNC'
+                             and store.settings()['mode']=='Manual Approval' and data['release_sha']==LIVE_CNC_RELEASE)
             if enabled:evidence='FIXTURE_APPROVED' if fixture_release is not None else 'APPROVED'
         except Exception:pass
     return {'enabled':enabled,'phase':10 if enabled else 9,'authorization_evidence':evidence,
             'reason':'FIXTURE_ONLY' if enabled and fixture_release else 'APPROVED' if enabled else 'PHASE_09_HARD_LOCK'}
+
+
+def cleanup_authorized(store):
+    """Future live-capable release only: clean up route-bound open CNC orders."""
+    root=store.db.parent.parent.parent
+    if not LIVE_CNC_RELEASE or (root/'DRY_RUN').exists() or root.parent.name=='rehearsal':
+        return False
+    try:
+        from .dhan import credentials
+        cid=credentials(store)['client_id'];fingerprint=route_fingerprint(store)
+        return any(r['client_id']==cid and r['product']=='CNC' and r['state'] in OPEN
+                   and r['route_sha256']==fingerprint for r in ExecutionJournal(store).orders())
+    except Exception:return False
 
 
 def mtf_authorization(store, *, fixture_release=None):
@@ -152,7 +166,7 @@ class ExecutionJournal(TicketJournal):
                 alert_error INTEGER NOT NULL DEFAULT 0, reason TEXT,
                 UNIQUE(user,order_id))''')
             columns={r[1] for r in db.execute('PRAGMA table_info(broker_orders)')}
-            for name in ('alert_body','submitted_at'):
+            for name in ('alert_body','submitted_at','route_sha256'):
                 if name not in columns:db.execute('ALTER TABLE broker_orders ADD COLUMN '+name+' TEXT')
             db.execute('''CREATE TABLE IF NOT EXISTS fills (
                 user TEXT NOT NULL, trade_ref TEXT NOT NULL, version TEXT NOT NULL,
@@ -167,7 +181,7 @@ class ExecutionJournal(TicketJournal):
                 AND NOT EXISTS(SELECT 1 FROM fills f WHERE f.user=order_intents.user
                     AND f.version=order_intents.version)""",(self.user,))
 
-    def claim(self, version, fresh, now, *, client_id, tick, eligible_cash, sellable, reprice=False, fee_reserve=None, deadline=None, clock=None):
+    def claim(self, version, fresh, now, *, client_id, tick, eligible_cash, sellable, reprice=False, fee_reserve=None, deadline=None, clock=None, route_sha256=None):
         """Trusted fresh ticket + eligibility from Phase 05/07; never browser input.
 
         eligible_cash is the current eligible CNC cash BEFORE journal commitments.
@@ -236,17 +250,17 @@ class ExecutionJournal(TicketJournal):
                     raise TicketConflict('Quote fetch or submission window expired before claim')
             correlation='tm'+sha256(f"{self.user}:{ticket['trade_date']}:{ticket['side']}:{ticket['symbol']}".encode()).hexdigest()[:28]
             request=payload(ticket,correlation,client_id,tick)
-            db.execute('INSERT INTO broker_orders(user,version,correlation,client_id) VALUES (?,?,?,?)',(self.user,version,correlation,client_id))
+            db.execute('INSERT INTO broker_orders(user,version,correlation,client_id,route_sha256) VALUES (?,?,?,?,?)',(self.user,version,correlation,client_id,route_sha256))
             db.execute("UPDATE order_intents SET state='CLAIMED' WHERE user=? AND version=?",(self.user,version))
             return request
 
     def orders(self):
         with self.store._connection() as db:
-            rows=db.execute('''SELECT i.version,i.body,i.state,b.correlation,b.client_id,b.order_id,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason,b.alert_body,b.submitted_at
+            rows=db.execute('''SELECT i.version,i.body,i.state,b.correlation,b.client_id,b.order_id,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason,b.alert_body,b.submitted_at,b.route_sha256
                 FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND b.user=?''',(self.user,self.user)).fetchall()
         return [{**json.loads(body),'version':v,'state':s,'correlation':c,'client_id':cid,'order_id':oid,
-                 'filled':n,'cancel_state':cs,'alert_sent':bool(a),'alert_error':bool(e),'reason':r,'alert_body':json.loads(ab) if ab else None,'submitted_at':sent}
-                for v,body,s,c,cid,oid,n,cs,a,e,r,ab,sent in rows]
+                 'filled':n,'cancel_state':cs,'alert_sent':bool(a),'alert_error':bool(e),'reason':r,'alert_body':json.loads(ab) if ab else None,'submitted_at':sent,'route_sha256':route_hash}
+                for v,body,s,c,cid,oid,n,cs,a,e,r,ab,sent,route_hash in rows]
 
     def acknowledge(self, version, order_id):
         if not isinstance(order_id,str) or not order_id:
@@ -368,7 +382,7 @@ class OfflineExecutor:
 
     def submit(self,version,fresh,*,tick,eligible_cash=None,sellable=None,deadline=None,reprice=False,fee_reserve=None):
         j=self.journal
-        request=j.claim(version,fresh,self.clock(),client_id=self.broker.client_id,tick=tick,eligible_cash=eligible_cash,sellable=sellable,reprice=reprice,fee_reserve=fee_reserve,deadline=deadline,clock=self.clock)
+        request=j.claim(version,fresh,self.clock(),client_id=self.broker.client_id,tick=tick,eligible_cash=eligible_cash,sellable=sellable,reprice=reprice,fee_reserve=fee_reserve,deadline=deadline,clock=self.clock,route_sha256=getattr(self.broker,'route_fingerprint',None))
         # A crash after claim is ambiguous; reconcile only, never re-place.
         if not j.preflight(version,self.clock()):return
         at=j._clock(self.clock())
@@ -451,9 +465,18 @@ class OfflineExecutor:
                 if row['state'] in OPEN and row['order_id']:
                     tasks.append(actions.submit(cancel,row,started))
             for f in tasks:f.result()
-        # Finish bounded reads, then reconcile newly discovered order IDs on the
-        # next scheduler tick. Never submit another order during recovery.
+        # Finish bounded reads and cancel newly discovered open orders during
+        # this one-shot cutoff, without repeating first-pass cancellations.
         pool.shutdown(wait=True)
+        first_ids={r['version'] for r in rows if r['order_id']}
+        late=[r for r in j.orders() if due(r) and r['state'] in OPEN and r['order_id']
+              and r['version'] not in first_ids]
+        with ThreadPoolExecutor(max_workers=max(1,len(late))) as actions:
+            follow=[]
+            for row in late:
+                started=Event();started.set()
+                follow.append(actions.submit(cancel,row,started))
+            for task in follow:task.result()
 
     def submit_current(self,version,*,load_current,collect_inputs):
         """Recompute approved terms from current trusted read-only evidence.
@@ -639,8 +662,39 @@ class DhanLiveOrderAdapter(DhanOrderFixtureAdapter):
         self.route_fingerprint=route_fingerprint(store)
         self.fixture_release=fixture_release
         self._observed=set()
+        self._egress_verified=False
         if fixture_release is not None and not isinstance(transport,httpx.MockTransport):
             raise ValueError('Fixture authorization requires mock transport')
+
+    def verify_egress(self):
+        """One routed public-IP observation per authorized job."""
+        from .dhan import AccountRoute
+        self._egress_verified=False
+        if isinstance(self.transport,AccountRoute):
+            self.transport.observation()
+        self._egress_verified=True
+
+    def _cleanup_allowed(self, oid=None):
+        import httpx
+        from .account_store import _check_file
+        from .dhan import AccountRoute,credentials,routed
+        try:
+            if route_fingerprint(self.store)!=self.route_fingerprint:return False
+            cfg=credentials(self.store)
+            if cfg['client_id']!=self.client_id:return False
+            if isinstance(self.transport,httpx.MockTransport):
+                root=self.store.db.parent.parent.parent;marker=root/'DRY_RUN'
+                _check_file(marker)
+                if not (self.fixture_release and root.parent.name=='rehearsal' and
+                        marker.read_text()=='trinity-isolated-verification-v1\n'):return False
+            elif not (LIVE_CNC_RELEASE and isinstance(self.transport,AccountRoute)
+                      and routed(self.store,cfg,None)==self.transport
+                      and cleanup_authorized(self.store)):return False
+            return any(r['client_id']==self.client_id and r['product']=='CNC' and r['state'] in OPEN
+                       and r['route_sha256']==self.route_fingerprint
+                       and (oid is None or r['order_id']==oid)
+                       for r in ExecutionJournal(self.store).orders())
+        except Exception:return False
 
     def _mutation_allowed(self):
         import httpx
@@ -654,7 +708,11 @@ class DhanLiveOrderAdapter(DhanOrderFixtureAdapter):
             # No live transport unless the separately reviewed source release
             # AND the exact account/route-bound approval both permit it.
             from .dhan import AccountRoute
-            return isinstance(self.transport,AccountRoute) and cnc_authorization(self.store)['enabled']
+            from .dhan import credentials,routed
+            try:
+                return (isinstance(self.transport,AccountRoute) and cnc_authorization(self.store)['enabled']
+                        and routed(self.store,credentials(self.store),None)==self.transport)
+            except Exception:return False
         return bool(self.fixture_release and cnc_authorization(self.store,fixture_release=self.fixture_release)['enabled'])
 
     def _call(self,method,path,body=None):
@@ -662,8 +720,13 @@ class DhanLiveOrderAdapter(DhanOrderFixtureAdapter):
         import re
         from .dhan import API,AccountRoute
         read=method=='GET' and (path in ('/orders','/trades') or re.fullmatch(r'/(?:orders/(?:correlation|external)|trades)/[A-Za-z0-9_-]{1,80}',path))
-        mutation=(method=='POST' and path=='/orders') or (method=='DELETE' and re.fullmatch(r'/orders/[A-Za-z0-9_-]{1,80}',path))
-        if not read and not (mutation and self._mutation_allowed()):raise PermissionError('PHASE_09_HARD_LOCK')
+        place=method=='POST' and path=='/orders'
+        cancel=method=='DELETE' and re.fullmatch(r'/orders/[A-Za-z0-9_-]{1,80}',path)
+        fixture=isinstance(self.transport,httpx.MockTransport)
+        allowed=(place and self._mutation_allowed()) or (cancel and
+                 (self._cleanup_allowed(path.rsplit('/',1)[1]) or (fixture and self._mutation_allowed())))
+        if not read and not (allowed and (fixture or self._egress_verified)):
+            raise PermissionError('PHASE_09_HARD_LOCK')
         selected=self.transport.transport() if isinstance(self.transport,AccountRoute) else self.transport
         if selected is None:raise ValueError('Account route required')
         try:
@@ -724,9 +787,11 @@ class DhanLiveOrderAdapter(DhanOrderFixtureAdapter):
         return report
 
     def cancel(self,order_id):
-        if not self._mutation_allowed():raise PermissionError('PHASE_09_HARD_LOCK')
+        import httpx
         oid=self._key(order_id)
-        # Existing durable journal may bind a known ACK even after restart.
+        fixture=isinstance(self.transport,httpx.MockTransport)
+        if not (self._cleanup_allowed(oid) or (fixture and self._mutation_allowed())):
+            raise PermissionError('PHASE_09_HARD_LOCK')
         if oid not in self._observed and not any(r['order_id']==oid and r['client_id']==self.client_id and r['state'] in OPEN for r in ExecutionJournal(self.store).orders()):raise ValueError('Unbound cancellation')
         r=self._call('DELETE','/orders/'+oid)
         if r.status_code not in (200,202):raise RuntimeError('Cancellation acceptance uncertain')
