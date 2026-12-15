@@ -176,156 +176,273 @@ class TelegramSender:
 
 
 # In-memory deterministic Royal Gold cards; no network or persistent images.
+def _card_mode(card):
+    from .execution import LIVE_CNC_RELEASE
+    return 'LIVE MODE' if (LIVE_CNC_RELEASE and card.get('live_authorized') is True and
+                           card['dry_run'] is False) else 'TEST MODE'
+
+
 def render_royal_gold(card):
+    """Deterministic mobile UI snapshot; overflow fails to existing text fallback."""
     from io import BytesIO
     from PIL import Image, ImageDraw, ImageFont
-    bg='#0E1117'; surface='#161B26'; border='#2A3244'; gold='#D4AF37'
-    ink='#F5F1E6'; muted='#94A3B8'
-    colors={'green':'#16A34A','amber':'#D97706','red':'#DC2626','gold':'#C9A24B'}
-    accents={'green':'#63DCA4','amber':'#F5BE68','red':'#FCA5A5','gold':'#E7C777'}
-    tints={'green':'#102B27','amber':'#352518','red':'#352027','gold':'#2E291E'}
-    image=Image.new('RGB',(1200,1080),bg); d=ImageDraw.Draw(image)
-    # Restrained vertical navy gradient, deterministic and cheap to draw.
-    for gy in range(1080):
-        blend=gy/1079
-        d.line((0,gy,1199,gy),fill=(int(17-5*blend),int(23-7*blend),int(33-11*blend)))
-    closing=card['title'].endswith('CLOSING REPORT')
+    W=1080; X=40; CW=1000; P=26; GAP=18; SECTION=28
+    ink='#171C20'; muted='#65686A'; gold='#9B6819'; line='#E9E5DD'
+    palette={'green':('#E8F5E9','#C1DEC4','#166534'),
+             'red':('#FDECEC','#F5C2C0','#A62D24'),
+             'amber':('#FBF2DF','#E8D4AB','#785016'),
+             'gold':('#FBF2DF','#E8D4AB','#785016'),
+             'neutral':('#F3F4F3','#E9E5DD','#65686A')}
+    # Bounded drawing surface; final image is cropped to measured content.
+    max_h=6000
+    layer=Image.new('RGBA',(W,max_h));d=ImageDraw.Draw(layer)
     fonts={}
     def font(size,bold=False):
         key=(size,bold)
         if key not in fonts:
-            suffix='-Bold' if bold else ''
-            for name in ('DejaVuSans'+suffix+'.ttf',
-                         '/usr/share/fonts/truetype/dejavu/DejaVuSans'+suffix+'.ttf',
-                         '/usr/share/fonts/truetype/liberation2/LiberationSans-'+('Bold' if bold else 'Regular')+'.ttf',
-                         '/usr/share/fonts/truetype/liberation/LiberationSans-'+('Bold' if bold else 'Regular')+'.ttf'):
+            for name in ('DejaVuSans'+('-Bold' if bold else '')+'.ttf',
+                         'LiberationSans-'+('Bold' if bold else 'Regular')+'.ttf'):
                 try:fonts[key]=ImageFont.truetype(name,size);break
                 except OSError:pass
             if key not in fonts:fonts[key]=ImageFont.load_default(size=size)
         return fonts[key]
-    def fit(value,width,size=25,bold=False):
-        value=str(value)
-        for n in range(size,17,-1):
-            f=font(n,bold)
-            if d.textlength(value,font=f)<=width:return value,f
-        raise ValueError('Card field exceeds available width')
-    def draw(x,y,value,width,size=25,color=ink,bold=False,right=False):
-        value,f=fit(value,width,size,bold)
-        d.text((x+width if right else x,y),value,font=f,fill=color,anchor='rt' if right else 'lt')
-    def box(x,y,w,h,fill=surface,outline=border):
-        d.rounded_rectangle((x,y,x+w,y+h),radius=12,fill=fill,outline=outline,width=1)
-        if h>=40:d.line((x+13,y+2,x+w-13,y+2),fill='#30384A',width=1)
-    def pill(x,y,value,color):
-        value,f=fit(value,260,21,True);w=int(d.textlength(value,font=f))+28
-        d.rounded_rectangle((x,y,x+w,y+34),radius=17,fill=tints[color],outline=colors[color],width=1)
-        d.text((x+14,y+7),value,font=f,fill=accents[color],anchor='lt')
-    box(42,35,1116,110,fill='#171E2A',outline='#414038')
-    d.ellipse((57,50,121,114),outline='#C9A24B',width=2)
-    d.ellipse((63,56,115,108),outline='#71603A',width=1)
-    d.text((89,82),'T',font=font(33,True),fill=gold,anchor='mm')
-    draw(137,48,'TRINITY EXECUTOR',700,24,gold,True)
-    if card['dry_run']:pill(974,45,'DRY RUN','amber')
-    draw(137,82,card['title'],1000,29,ink,True)
-    pill(137,108,card['user'].upper(),'gold')
-    draw(250,115,card['meta'],880,21,muted)
-    y=165
+    def measure(value,size=28,bold=False):
+        return d.textlength(str(value),font=font(size,bold))
+    def wrap(value,width,size=28,bold=False):
+        value=str(value);out=[];current=''
+        for word in value.split():
+            candidate=(current+' '+word).strip()
+            if measure(candidate,size,bold)>width and current:
+                out.append(current);current=word
+            else:current=candidate
+            if measure(current,size,bold)>width:
+                chunk=''
+                for char in current:
+                    if chunk and measure(chunk+char,size,bold)>width:
+                        out.append(chunk);chunk=char
+                    else:chunk+=char
+                current=chunk
+        if current:out.append(current)
+        return out or ['']
+    def txt(x,y,value,width,size=28,bold=False,color=ink,right=False):
+        lines=wrap(value,width,size,bold)
+        step=size+8
+        for i,value in enumerate(lines):
+            d.text((x+width if right else x,y+i*step),value,font=font(size,bold),
+                   fill=color,anchor='rt' if right else 'lt')
+        return len(lines)*step
+    def rect(x,y,w,h,fill='#FFFFFF',border=line,radius=18):
+        if y+h>max_h-44:raise ValueError('Telegram card too tall')
+        d.rounded_rectangle((x,y,x+w-1,y+h-1),radius=radius,fill=fill,outline=border,width=2)
+    def chip(x,y,value,tone='neutral',right=False,maxw=948):
+        fill,border,color=palette[tone]
+        w=min(maxw,int(measure(value,28,True))+36)
+        h=12+len(wrap(value,w-32,28,True))*36
+        if right:x-=w
+        rect(x,y,w,h,fill,border,24)
+        txt(x+16,y+6,value,w-32,28,True,color)
+        return h
+    def label(y,value):
+        return txt(X,y,value,CW,28,True)+12
+    def fact(x,y,w,title,value,tone=None,note=None,height=None):
+        title_lines=wrap(title,w-2*P,28,True)
+        value_lines=wrap(value,w-2*P,42,True)
+        note_lines=wrap(note,w-2*P,28) if note else []
+        h=max(height or 0,2*P+len(title_lines)*36+10+len(value_lines)*50+
+              (10+len(note_lines)*36 if note else 0))
+        fill,border,color=palette[tone] if tone else ('#FFFFFF',line,ink)
+        rect(x,y,w,h,fill,border)
+        yy=y+P
+        yy+=txt(x+P,yy,title,w-2*P,28,True,color if tone else muted)
+        yy+=10
+        yy+=txt(x+P,yy,value,w-2*P,42,True,color)
+        if note:txt(x+P,yy+10,note,w-2*P,28,False,muted)
+        return h
+    # WebUI trend-mark, rendered at the approved 96px scale.
+    mark=Image.new('RGB',(96,96));md=ImageDraw.Draw(mark)
+    for i in range(96):
+        k=i/95
+        md.line((0,i,95,i),fill=tuple(round(a+(b-a)*k) for a,b in zip((255,249,233),(241,223,185))))
+    mask=Image.new('L',(96,96));ImageDraw.Draw(mask).rounded_rectangle((0,0,95,95),radius=16,fill=255)
+    layer.paste(mark,(X,40),mask)
+    d.rounded_rectangle((X,40,X+95,135),radius=16,outline='#E8D4AB',width=2)
+    def points(coords):return [(X+17+int(a*2.6),57+int(b*2.6)) for a,b in coords]
+    d.line(points([(3,17),(9,11),(13,15),(21,5)]),fill=gold,width=5,joint='curve')
+    d.line(points([(15,5),(21,5),(21,11)]),fill=gold,width=5,joint='curve')
+    txt(156,40,'Trinity Momentum',570,34,True)
+    txt(156,82,'Executor',570,64,True)
+    mode=_card_mode(card)
+    chip(1040,58,mode,'green' if mode=='LIVE MODE' else 'amber',right=True)
+    y=184
+    # Account information is never fabricated; the right timestamp may wrap
+    # onto a second line rather than shrinking the approved mobile type scale.
+    user=card['user'].capitalize()
+    account=card.get('account') or 'Not observed'
+    badge='Dhan '+account
+    user_w=int(measure(user,34,True))
+    badge_w=int(measure(badge,28,True))+36
+    meta_w=int(measure(card['meta'],28))
+    single=user_w+18+badge_w+24+meta_w<=CW-2*P
+    ah=92 if single else 130
+    rect(X,y,CW,ah)
+    txt(X+P,y+20,user,user_w+2,34,True)
+    chip(X+P+user_w+18,y+14,badge,'gold',maxw=650)
+    if single:txt(X+P,y+28,card['meta'],CW-2*P,28,False,muted,True)
+    else:txt(X+P,y+78,card['meta'],CW-2*P,28,False,muted,True)
+    y+=ah+SECTION
+    y+=txt(X,y,card['title'],CW,42,True)
+    d.rectangle((X,y+4,X+89,y+8),fill=gold);y+=SECTION+12
     if card.get('banner'):
-        label,tone=card['banner'];box(42,y,1116,52,fill=tints[tone],outline=colors[tone])
-        d.ellipse((59,y+20,70,y+31),fill=accents[tone])
-        draw(84,y+14,label,1058,25,accents[tone],True);y+=64
+        value,tone=card['banner'];fill,border,color=palette[tone]
+        h=max(84,2*P+len(wrap(value,CW-2*P,34,True))*42)
+        rect(X,y,CW,h,fill,border)
+        txt(X+P,y+P,value,CW-2*P,34,True,color);y+=h+SECTION
     for section in card['sections']:
         kind=section[0]
         if kind=='table':
             _,heading,headers,widths,rows,empty=section
-            draw(42,y,heading,1116,24,gold,True);y+=35
+            if heading=='Three Gems / BUY Recommendations':
+                txt(X,y,'THREE GEMS ·',300,28,True)
+                chip(332,y-6,'● BUY RECOMMENDATIONS','green')
+                y+=58
+                for cells,note in rows:
+                    symbol,sector,cmp,budget,qty=cells
+                    leftw=420;rightw=498
+                    sub='Qty '+qty+' · Budget '+budget
+                    left_h=len(wrap(symbol,leftw,34,True))*42+8+len(wrap(sector,leftw,28))*36
+                    right_h=len(wrap(cmp,rightw,42,True))*50+8+12+len(wrap(sub,rightw-32,28,True))*36
+                    note_h=(12+len(wrap(note,CW-2*P,28))*36) if note else 0
+                    h=2*P+max(left_h,right_h)+note_h
+                    rect(X,y,CW,h)
+                    sy=y+P
+                    sy+=txt(X+P,sy,symbol,leftw,34,True)
+                    txt(X+P,sy+8,sector,leftw,28,False,muted)
+                    ry=y+P+txt(1040-P-rightw,y+P,cmp,rightw,42,True,ink,True)
+                    chip(1040-P,ry+8,sub,'neutral',True,rightw)
+                    if note:txt(X+P,y+h-P-note_h+12,note,CW-2*P,28,False,muted)
+                    y+=h+GAP
+            else:
+                y+=label(y,heading.upper())
+                for cells,note in rows:
+                    side=cells[0][0]
+                    name=cells[1]
+                    detail=(str(cells[2])+' · Est. '+str(cells[4])) if heading=='Tickets' else ('Filled '+str(cells[2])+' · Cancel '+str(cells[4]).replace('_',' '))
+                    state,tone=cells[3] if isinstance(cells[3],tuple) else (cells[3],'neutral')
+                    title=side+' · '+name
+                    h=2*P+len(wrap(title,600,34,True))*42+16+len(wrap(detail,CW-2*P,28))*36
+                    if note:h+=len(wrap(note,CW-2*P,28))*36+8
+                    rect(X,y,CW,h)
+                    txt(X+P,y+P,title,600,34,True,palette['green' if side=='BUY' else 'red'][2])
+                    chip(1040-P,y+P,state,tone,True,320)
+                    yy=y+P+len(wrap(title,600,34,True))*42+16
+                    yy+=txt(X+P,yy,detail,CW-2*P,28,False,muted)
+                    if note:txt(X+P,yy+8,note,CW-2*P,28,False,muted)
+                    y+=h+GAP
             if not rows:
-                h=70 if closing else 48
-                box(42,y,1116,h);draw(58,y+(h-24)//2,empty,1084,23,muted);y+=h+12;continue
-            box(42,y,1116,36);x=54
-            for label,w in zip(headers,widths):
-                draw(x,y+8,label,w-12,19,muted,True,right=label in ('Live CMP','Budget','Qty','Est. cost','Filled / Qty'));x+=w
-            y+=40
-            for cells,note in rows:
-                base_h=58 if closing else 42
-                h=base_h+(28 if note else 0)
-                if y+h>1000:raise ValueError('Card table exceeds canvas')
-                box(42,y,1116,h);x=54
-                for cell,w,label in zip(cells,widths,headers):
-                    value,tone=cell if isinstance(cell,tuple) else (cell,None)
-                    mid=(base_h-32)//2
-                    if tone:
-                        value,f=fit(value,w-28,21,True)
-                        pw=int(d.textlength(value,font=f))+18
-                        d.rounded_rectangle((x,y+mid,x+pw,y+mid+32),radius=13,fill=tints[tone],outline=colors[tone],width=1)
-                        d.text((x+9,y+mid+6),value,font=f,fill=accents[tone],anchor='lt')
-                    else:draw(x,y+(base_h-23)//2,value,w-12,23,ink,bold=label=='Symbol',right=label in ('Live CMP','Budget','Qty','Est. cost','Filled / Qty'))
-                    x+=w
-                if note:draw(54,y+base_h-3,note,1084,19,muted)
-                y+=h+4
-            y+=9
+                note='BUY: tick-aligned CMP +2% LIMIT · SELL: MARKET' if heading=='Tickets' else None
+                h=2*P+len(wrap(empty,CW-2*P,34,True))*42+(8+len(wrap(note,CW-2*P,28))*36 if note else 0)
+                rect(X,y,CW,h)
+                yy=y+P+txt(X+P,y+P,empty,CW-2*P,34,True)
+                if note:txt(X+P,yy+8,note,CW-2*P,28,False,muted)
+                y+=h+GAP
+            y+=SECTION-GAP
         elif kind=='tiles':
             _,heading,columns,tiles=section
-            if heading:draw(42,y,heading,1116,26,gold,True);y+=35
-            w=(1116-12*(columns-1))//columns
+            if heading:y+=label(y,heading.upper())
+            columns=min(columns,2)
             for start in range(0,len(tiles),columns):
-                row=tiles[start:start+columns];h=100 if closing else 82 if columns==2 else 70
-                if y+h>1000:raise ValueError('Card tiles exceed canvas')
-                for i,(label,value,tone) in enumerate(row):
-                    x=42+i*(w+12);tile_w=1116 if len(row)==1 else w
-                    box(x,y,tile_w,h)
-                    draw(x+14,y+12,label,tile_w-28,20,muted)
-                    draw(x+14,y+(48 if closing else 38),value,tile_w-28,26,accents.get(tone,ink),True)
-                y+=h+8
-            y+=6
-        elif kind=='advisory':
-            _,label,value=section
-            box(42,y,1116,72,outline=colors['amber'])
-            draw(58,y+10,label,1084,22,accents['amber'],True)
-            draw(58,y+37,value,1084,21,ink);y+=82
+                row=tiles[start:start+columns];w=(CW-GAP*(len(row)-1))//len(row)
+                heights=[]
+                for title,value,tone in row:
+                    heights.append(2*P+len(wrap(title,w-2*P,28,True))*36+10+len(wrap(value,w-2*P,42,True))*50)
+                h=max(158,*heights)
+                for i,(title,value,tone) in enumerate(row):
+                    # Status values stay on crisp white tiles; only text is colored.
+                    x=X+i*(w+GAP)
+                    rect(x,y,w,h)
+                    yy=y+P+txt(x+P,y+P,title,w-2*P,28,True,muted)+10
+                    txt(x+P,yy,value,w-2*P,42,True,palette[tone][2] if tone else ink)
+                y+=h+GAP
+            y+=SECTION-GAP
+        elif kind=='capital':
+            _,heading,tiles=section
+            y+=label(y,heading.upper())
+            for title,value,tone,note in tiles:
+                y+=fact(X,y,CW,title,value,tone,note)+GAP
+            y+=SECTION-GAP
+        elif kind in ('advisory','note'):
+            _,title,value=section
+            tone='amber' if kind=='advisory' else None
+            fill,border,color=palette[tone] if tone else ('#FFFFFF',line,ink)
+            h=2*P+len(wrap(title,CW-2*P,28,True))*36+8+len(wrap(value,CW-2*P,28))*36
+            rect(X,y,CW,h,fill,border)
+            yy=y+P+txt(X+P,y+P,title,CW-2*P,28,True,color)+8
+            txt(X+P,yy,value,CW-2*P,28,False,muted)
+            y+=h+SECTION
         elif kind=='holdings':
-            _,label,values=section
-            draw(42,y,label,1116,24,gold,True);y+=37
-            x=42
+            _,heading,values=section
+            y+=label(y,heading.upper())
+            x=X;row_h=0
             for value in values:
-                value,f=fit(value,1050,23,True);pw=int(d.textlength(value,font=f))+44
-                if x+pw>1158:x=42;y+=52
-                if y+42>1000:raise ValueError('Card holdings exceed canvas')
-                box(x,y,pw,42,fill='#1B2532',outline='#414C5B')
-                d.text((x+22,y+10),value,font=f,fill=ink,anchor='lt');x+=pw+10
-            y+=54
-        elif kind=='note':
-            _,label,value=section
-            draw(42,y,label,1116,23,gold,True);y+=30
-            words=str(value).split();line=''
-            for word in words:
-                test=(line+' '+word).strip()
-                if d.textlength(test,font=font(22))>1100 and line:
-                    draw(42,y,line,1116,22,muted);y+=28;line=word
-                else:line=test
-            if line:draw(42,y,line,1116,22,muted);y+=28
-            y+=7
+                w=min(CW,int(measure(value,28,True))+36)
+                if x+w>1040:x=X;y+=row_h+GAP;row_h=0
+                row_h=max(row_h,chip(x,y,value,'neutral',maxw=CW));x+=w+GAP
+            y+=row_h+SECTION
         else:raise ValueError('Unknown card section')
-    if y+54>1060:raise ValueError('Card exceeds canvas')
-    height=max(760,min(1080,y+64))
-    footer_y=height-64
-    d.line((42,footer_y+2,1158,footer_y+2),fill=border,width=1)
-    draw(42,footer_y+13,card['footer'],1116,20,muted)
-    image=image.crop((0,0,1200,height))
-    frame=ImageDraw.Draw(image)
-    frame.rounded_rectangle((20,20,1180,height-20),radius=20,outline='#8E7540',width=1)
-    frame.rounded_rectangle((25,25,1175,height-25),radius=17,outline='#4C4432',width=1)
-    out=BytesIO();image.save(out,format='PNG',compress_level=1)
+    d.line((X,y,1040,y),fill=line,width=2)
+    y+=18+txt(X,y+18,card['footer'],CW,28,False,muted)
+    height=y+44
+    if height>max_h:raise ValueError('Telegram card too tall')
+    # Compute a small exact-token gradient, then upscale smoothly (no network).
+    bg=Image.new('RGB',(108, max(2,height//10)));pixels=bg.load()
+    import math
+    for by in range(bg.height):
+        for bx in range(bg.width):
+            u=bx/(bg.width-1);v=by/(bg.height-1)
+            k=(u+v)/2
+            glow=max(0.0,1-math.hypot(u-.9,v)/.30)
+            base=[a+(b-a)*k for a,b in zip((250,249,247),(243,244,243))]
+            pixels[bx,by]=tuple(round(a+(b-a)*glow) for a,b in zip(base,(246,235,214)))
+    image=bg.resize((W,height),Image.Resampling.BILINEAR).convert('RGBA')
+    image.alpha_composite(layer.crop((0,0,W,height)))
+    out=BytesIO();image.convert('RGB').save(out,format='PNG',compress_level=1)
     return out.getvalue()
 
 
 def _card_base(title,user,now,dry_run,*,product='CNC',footer='Trinity Momentum V2.0 · Verify current broker status.'):
     return dict(title=title,user=user,dry_run=dry_run,
-                meta=now.astimezone(IST).strftime('%d %b %Y · %H:%M:%S IST')+' · '+str(product),
-                sections=[],footer=footer)
+                meta=now.astimezone(IST).strftime('%d %b %Y · %H:%M IST')+' · '+str(product),
+                sections=[],footer=footer,account='Not observed',live_authorized=False)
 
 
 def _caption(user,dry_run,label,details):
     return ('[DRY RUN] ' if dry_run else '')+label+' ('+user.capitalize()+') · '+details
+
+
+def _with_card_account(result,store):
+    """Presentation only: obtain the same account's masked ID and current authorization."""
+    from html import unescape
+    from .dhan import credentials
+    from .execution import cnc_authorization
+    card,caption=result
+    try:
+        card['account']=unescape(Operations._mask(credentials(store).get('client_id')))
+        card['live_authorized']=cnc_authorization(store)['enabled'] is True
+    except Exception:
+        card['live_authorized']=False
+    if _card_mode(card)=='TEST MODE' and not caption.startswith(('[DRY RUN]','[TEST MODE]')):
+        caption='[TEST MODE] '+caption
+    return card,caption
+
+
+def _cash_note(balance,cap):
+    try:
+        if balance is None or type(cap) is not int:return None
+        rupees=Decimal(str(balance))
+        if not rupees.is_finite() or rupees<0 or rupees*100<=cap:return None
+        return (f'₹{rupees:,.2f} broker balance not eligible' if cap==0 else
+                f'₹{rupees:,.2f} broker balance · only verified CNC cash eligible')
+    except (ArithmeticError,ValueError,TypeError):return None
 
 
 def _ticket_card(plan,now,dry_run):
@@ -350,11 +467,10 @@ def _ticket_card(plan,now,dry_run):
                       unescape(Operations._order_type(t)),(t['state'],'green' if t['state']=='APPROVED' else 'amber'),est],None))
     c['sections'].append(('table','Tickets',['Side','Symbol × Qty','Order terms','State','Est. cost'],
                           [104,235,310,206,237],rows,'No eligible BUY or SELL tickets today'))
-    c['sections'].append(('tiles','Cash overview',4,[
-        ('Configured Allocation',m(plan.get('allocated_capital_paise')),None),
-        ('Verified Dhan CNC Cash',m(plan.get('broker_cash_cap_paise')),None),
-        ('Eligible Buy Cash',m(plan.get('eligible_buy_cash_paise')),'green'),
-        ('Reserved',m(plan.get('reserved_buy_paise')),None)]))
+    c['sections'].append(('capital','Capital & allocation',[
+        ('Effective Budget',m(plan.get('eligible_buy_cash_paise')),'gold',
+         'Configured allocation '+m(plan.get('allocated_capital_paise'))+' · Reserved '+m(plan.get('reserved_buy_paise'))),
+        ('Verified Dhan CNC Cash',m(plan.get('broker_cash_cap_paise')),None,_cash_note(plan.get('available_trading_balance'),plan.get('broker_cash_cap_paise')))]))
     caption=_caption(plan['user'],dry_run,'15:10 Preview',f"{len(plan['tickets'])} tickets · Eligible {m(plan.get('eligible_buy_cash_paise'))} · {plan['mode']}")
     return c,caption
 
@@ -367,6 +483,7 @@ def _health_card(user,now,dry_run,evidence,summary,matched,route_ok,ready,recove
         'RENEWAL PENDING · NEXT DAY CLOSED' if 'RENEWAL PENDING' in summary['readiness'] else 'REVIEW REQUIRED')
     c=_card_base('DHAN TOKEN RECOVERY VERIFIED' if recovered else '05:00 PM DHAN HEALTH CHECK',user,now,dry_run,product=product)
     c['banner']=(result,'green' if ready else 'amber' if 'PENDING' in result else 'red')
+    if matched:c['account']=unescape(Operations._mask(evidence.get('client_id')))
     def status(ok,yes='Verified',no='Not verified'):return (yes,'green') if ok else (no,'amber')
     auth=status(summary['authentication'],no='Review required')
     renewal=status(summary['token_renewed'] or recovered,'AUTO-RECOVERED' if recovered else 'Verified')
@@ -397,6 +514,9 @@ def _closing_card(plan,now,dry_run,obs):
         ('Eligible Strategy Cash',cash,None)]))
     holdings=obs.get('holdings')
     c['sections'].append(('holdings','Active Holdings',([f"{h['symbol']} × {h['quantity']}" for h in holdings] or ['None']) if holdings is not None else ['Not observed']))
+    c['sections'].append(('capital','Capital & allocation',[
+        ('Effective Budget',m(plan.get('eligible_buy_cash_paise')),'gold',None),
+        ('Verified Dhan CNC Cash',m((obs.get('funds') or {}).get('eligible_broker_cash_paise')),None,None)]))
     return c,_caption(plan['user'],dry_run,'15:30 Closing',f"{len(rows)} orders · Cash {cash}")
 
 
@@ -407,6 +527,7 @@ def _order_card(r,execution,now,dry_run):
     closed=(r['side']=='SELL' and execution.get('position_closed') is True and execution.get('open_quantity')==0
             and type(execution.get('gross_realized_paise')) is int and execution.get('entry_price') is not None)
     c=_card_base('POSITION CLOSED' if closed else 'ORDER EXECUTED',r['user'],now,dry_run,product=r.get('product','CNC'))
+    c['account']=unescape(Operations._mask(r.get('client_id')))
     c['banner']=(str(r['symbol'])+(' · '+str(r.get('exit_reason') or 'Verified exit') if closed else ''),'gold' if closed else 'green')
     tiles=[('Side',r['side'],'green' if r['side']=='BUY' else 'red'),('Product',r.get('product','CNC'),None),
            ('Filled Qty',f"{r['filled']}/{r['quantity']}",'green'),('Execution Price',f'₹{price:,.2f}',None),
@@ -659,7 +780,7 @@ class Operations:
         lines.append(f"⚙️ Mode: {mode} · 🕒 Preview Generated: {at.strftime('%H:%M:%S')} IST")
         lines.append('TEST Mode — no approval or order sent to Dhan.' if dry_run else 'Review current version in Royal Gold. No order submitted by this message.')
         batch=sha256(json.dumps({'mode':plan['mode'],'adjustedSymbols':adjusted,'recommendations':recommendations,'allocation':plan.get('allocated_capital_paise'),'eligible_cash':plan.get('eligible_buy_cash_paise'),'broker_cash':plan.get('broker_cash_cap_paise'),'ledger_cash':plan.get('strategy_ledger_cash_paise'),'proposed_allocation':plan.get('proposed_allocation_paise'),'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','reference_cmp','order_type','state')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
-        return self.deliver(('dry:' if dry_run else '')+'ticket:'+plan['trade_date']+':'+batch,'\n'.join(lines),now,resolve=resolve,send=send,html=True,card=lambda:_ticket_card(plan,now,dry_run))
+        return self.deliver(('dry:' if dry_run else '')+'ticket:'+plan['trade_date']+':'+batch,'\n'.join(lines),now,resolve=resolve,send=send,html=True,card=lambda:_with_card_account(_ticket_card(plan,now,dry_run),self.store))
 
     def reapproval_message(self,old,new,now,*,resolve,send,dry_run=False):
         if old['user']!=self.user or new['user']!=self.user or old['side']!='BUY' or new['side']!='BUY' or old['symbol']!=new['symbol']:
@@ -699,7 +820,7 @@ class Operations:
             except (ValueError,TypeError):pass
         lines.append(f"📩 Source: Trinity Momentum V2.0 | 🟢 Mode: {mode} ({user}) | 🕒 {label} At: {at.strftime('%H:%M:%S')} IST")
         key=('dry:' if dry_run else '')+'order:'+r['version']+':'+status+(':closed' if status=='FILLED' and execution.get('position_closed') is True and execution.get('open_quantity')==0 else '')
-        return self.deliver(key,'\n'.join(lines),now,resolve=resolve,send=send,html=True,card=(lambda:_order_card(r,execution,now,dry_run)) if status=='FILLED' else None)
+        return self.deliver(key,'\n'.join(lines),now,resolve=resolve,send=send,html=True,card=(lambda:_with_card_account(_order_card(r,execution,now,dry_run),self.store)) if status=='FILLED' else None)
 
     def order_notices(self,journal,now,*,resolve,send,dry_run=False,portfolio=None):
         for r in journal.orders():
@@ -737,7 +858,7 @@ class Operations:
         obs=self.view(now).get('observation') or {}
         lines.append('💵 Eligible Strategy Cash: '+self._money((obs.get('funds') or {}).get('eligible_strategy_cash_paise')))
         lines.append('Active Holdings: '+(escape(', '.join(f"{h['symbol']} × {h['quantity']}" for h in obs['holdings'])) if obs.get('holdings') is not None else 'Not observed'))
-        return self.deliver(('dry:' if dry_run else '')+'close:'+plan['trade_date'],'\n'.join(lines),now,resolve=resolve,send=send,html=True,card=lambda:_closing_card(plan,now,dry_run,obs))
+        return self.deliver(('dry:' if dry_run else '')+'close:'+plan['trade_date'],'\n'.join(lines),now,resolve=resolve,send=send,html=True,card=lambda:_with_card_account(_closing_card(plan,now,dry_run,obs),self.store))
 
     def health_message(self,now,*,evidence,sessions,master_ok,resolve=None,send=None,dry_run=False):
         at=now.astimezone(IST);day=at.date().isoformat();next_day=min((d for d in sessions if d>day),default=None)
@@ -765,7 +886,7 @@ class Operations:
         if send is not None:
             key=('dry:' if dry_run else '')+('health:recovery:'+recovery_id if recovered else 'health:'+day)
             delivered=self.deliver(key,'\n'.join(lines),now,resolve=resolve,send=send,html=True,
-                card=lambda:_health_card(self.user,now,dry_run,evidence,summary,matched,route_ok,ready,recovered,portal_note,self.store.settings()['mode'],self.store.product_mode()))
+                card=lambda:_with_card_account(_health_card(self.user,now,dry_run,evidence,summary,matched,route_ok,ready,recovered,portal_note,self.store.settings()['mode'],self.store.product_mode()),self.store))
             if recovered and delivered:
                 summary.update(recovery_id=None,recovery_pending=False);self._record('health','health',summary,'RECORDED',now)
         return summary

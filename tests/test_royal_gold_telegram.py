@@ -49,7 +49,11 @@ def assert_png(call,dry):
     kind,chat,png,caption=call
     assert kind=='photo' and chat=='101' and png.startswith(b'\x89PNG\r\n\x1a\n')
     with Image.open(BytesIO(png)) as image:
-        assert image.format=='PNG' and image.width==1200 and 760<=image.height<=1080
+        assert image.format=='PNG' and image.width==1080 and 1080<image.height<=6000
+        r,g,b=image.convert('RGB').getpixel((0,0))
+        assert r>=240 and g>=230 and b>=210
+        warm=image.convert('RGB').getpixel((970,0))
+        assert warm[0]>warm[2] and warm[2]<b
         image.verify()
     assert ('[DRY RUN]' in caption)==dry and '\n' not in caption
 
@@ -178,3 +182,37 @@ def test_cutoff_confirmed_delivery_returns_true_and_deduplicates(ops):
     assert ops.incomplete_sell(event,NOW,**kw) is True
     assert ops.incomplete_sell(event,NOW,**kw) is True
     assert [c[0] for c in send.calls]==['text']
+
+
+def test_mobile_mode_chips_and_dynamic_height(monkeypatch):
+    from executor import execution
+    card,_=jobs._ticket_card(plan(),NOW,False)
+    monkeypatch.setattr(execution,'LIVE_CNC_RELEASE',None)
+    card['live_authorized']=True
+    assert jobs._card_mode(card)=='TEST MODE'
+    monkeypatch.setattr(execution,'LIVE_CNC_RELEASE','a'*64)
+    assert jobs._card_mode(card)=='LIVE MODE'
+    live=jobs.render_royal_gold(card)
+    card['dry_run']=True
+    assert jobs._card_mode(card)=='TEST MODE'
+    test=jobs.render_royal_gold(card)
+    assert live!=test
+    with Image.open(BytesIO(live)) as a, Image.open(BytesIO(test)) as b:
+        assert a.size==b.size
+        assert a.getpixel((900,70))!=b.getpixel((900,70))
+    card['dry_run']=False;card['live_authorized']=False
+    assert jobs._card_mode(card)=='TEST MODE'
+    p=plan();p['recommendations']*=3
+    longer=jobs.render_royal_gold(jobs._ticket_card(p,NOW,True)[0])
+    with Image.open(BytesIO(longer)) as a, Image.open(BytesIO(test)) as b:
+        assert a.height>b.height
+
+
+def test_mobile_cash_does_not_invent_balance():
+    p=plan();p.update(available_trading_balance='979.46',broker_cash_cap_paise=0)
+    card,_=jobs._ticket_card(p,NOW,True)
+    capital=next(x for x in card['sections'] if x[0]=='capital')
+    assert capital[2][1][3]=='₹979.46 broker balance not eligible'
+    del p['available_trading_balance']
+    card,_=jobs._ticket_card(p,NOW,True)
+    assert next(x for x in card['sections'] if x[0]=='capital')[2][1][3] is None
