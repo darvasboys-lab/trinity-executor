@@ -4,7 +4,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import math
 
 STRATEGY = 'trinity-v2-rs40-ema30-075'
-FLAGS = ('retained', 'preview', 'prelaunch', 'adjustedSymbols', 'refreshIssue')
+FLAGS = ('retained', 'preview', 'prelaunch', 'refreshIssue')
 
 
 class SignalUnavailable(ValueError):
@@ -38,6 +38,14 @@ def previous_session(trade_day, is_session):
     raise SignalUnavailable('Previous trading session unavailable')
 
 
+def adjusted_symbols(panel):
+    """Symbol-scoped advisory from a verified feed, not a day-wide veto."""
+    values=panel.get('adjustedSymbols',[])
+    require(isinstance(values,list) and all(isinstance(s,str) and s.strip() for s in values),
+            'Invalid adjusted-symbol advisory')
+    return sorted(set(values))
+
+
 def verify_feed(panel, status, archive, trade_day, is_session):
     prior = previous_session(trade_day, is_session)
     require(panel.get('version') == 1 and panel.get('verified') is True
@@ -45,6 +53,7 @@ def verify_feed(panel, status, archive, trade_day, is_session):
             and panel.get('date') == prior, 'Previous verified Trinity close unavailable')
     require(status.get('target') == prior and status.get('state') == 'CURRENT'
             and status.get('vault') == 'VERIFIED', 'Dashboard refresh not verified')
+    adjusted_symbols(panel)
     require(archive.get('date') == prior and archive.get('eligibilityAsOf') == panel.get('eligibilityAsOf'),
             'Signal archive does not match feed')
     dates = panel.get('sessions')
@@ -76,6 +85,9 @@ def holding_signal(holding, panel, dates, marks):
     """Same permanent winner extension and strict close break as Royal Gold JS."""
     symbol, bought = holding['symbol'], holding['bought']
     wait = {'action':'WAIT','active_ema':None,'reason':'Verified purchase/latest history unavailable'}
+    # Match Trinity's existing symbol-specific WAIT on revised history.
+    if symbol in adjusted_symbols(panel):
+        return {**wait,'reason':'Adjusted-price revision detected; review before acting'}
     sessions = [d for d in dates if d >= bought]
     if not sessions or sessions[0] != bought or symbol not in marks:
         return wait
@@ -172,4 +184,5 @@ def build_plan(snapshot, panel, status, archive, trade_day, is_session):
         symbols.add(s);sectors.add(sector.casefold())
     return {'strategy':STRATEGY,'signal_date':prior,'trade_date':trade_day,'ledger_revision':snapshot.get('revision'),
             'cash_paise':cash,'equity_at_signal_prices_paise':equity,'risk':risk,'vacancies':vacancies,
+            'adjustedSymbols':adjusted_symbols(panel),
             'holdings':decisions,'buy_candidates':candidates,'funded':bool(snapshot.get('funded'))}

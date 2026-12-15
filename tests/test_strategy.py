@@ -85,9 +85,9 @@ def test_five_losses_exact_ten_sessions_and_nonloss_reset():
     assert risk_for(s,dates,dates[4])['denominator']==3
 
 
-@pytest.mark.parametrize('flag',['retained','preview','prelaunch','adjustedSymbols','refreshIssue'])
+@pytest.mark.parametrize('flag',['retained','preview','prelaunch','refreshIssue'])
 def test_unverified_feed(flag):
-    args=fixture();args[1][flag]=True
+    args=fixture();args[1][flag]=True;args[1]['adjustedSymbols']=['INDPRUD']
     with pytest.raises(SignalUnavailable):build_plan(*args)
 
 
@@ -172,3 +172,35 @@ def test_active_release_reader_is_read_only(tmp_path):
     assert result==build_plan(*args)
     after={p.relative_to(tmp_path):p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
     assert before==after
+
+
+def test_verified_feed_accepts_unrelated_adjusted_symbol():
+    args=fixture()
+    original=build_plan(*args)
+    args[1]['adjustedSymbols']=['INDPRUD']
+    plan=build_plan(*args)
+    assert plan['adjustedSymbols']==['INDPRUD']
+    assert {k:v for k,v in plan.items() if k!='adjustedSymbols'}=={k:v for k,v in original.items() if k!='adjustedSymbols'}
+
+
+@pytest.mark.parametrize('field,value',[('verified',False),('vault','PENDING'),('state','BUILDING')])
+def test_adjusted_advisory_does_not_bypass_verification(field,value):
+    args=fixture();args[1]['adjustedSymbols']=['INDPRUD']
+    (args[1] if field=='verified' else args[2])[field]=value
+    with pytest.raises(SignalUnavailable):build_plan(*args)
+
+
+def test_adjusted_holding_waits_without_blocking_unrelated_candidates():
+    args=fixture(rows=[[100,95,90],[94,95,90],[120,115,110]])
+    assert build_plan(*args)['holdings'][0]['action']=='SELL'
+    args[1]['adjustedSymbols']=['A','INDPRUD']
+    p=build_plan(*args)
+    assert p['holdings'][0]['action']=='WAIT'
+    assert 'Adjusted-price revision' in p['holdings'][0]['reason']
+    assert [x['symbol'] for x in p['buy_candidates']]==['C','D']
+
+
+@pytest.mark.parametrize('value',[True,'INDPRUD',[None]])
+def test_malformed_adjusted_advisory_rejected(value):
+    args=fixture();args[1]['adjustedSymbols']=value
+    with pytest.raises(SignalUnavailable):build_plan(*args)

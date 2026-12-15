@@ -196,3 +196,12 @@ def test_recorded_capital_larger_than_dhan_cash_sizes_all_three_fairly():
     assert len(r['tickets'])==3
     assert all(v['effective_allocation_paise']==32648 for v in r['recommendations'])
     assert all(t['quantity']==3 for t in r['tickets'])
+
+
+def test_adjusted_advisory_preserves_ticket_terms():
+    x=inputs();baseline=prepare_tickets(**x)
+    x['plan']['adjustedSymbols']=['INDPRUD']
+    result=prepare_tickets(**x)
+    assert result['adjustedSymbols']==['INDPRUD']
+    assert result['tickets']==baseline['tickets']
+    assert result['eligible_buy_cash_paise']==baseline['eligible_buy_cash_paise']

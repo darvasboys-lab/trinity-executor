@@ -174,7 +174,7 @@ class Operations:
                 ON CONFLICT(user,key) DO UPDATE SET body=excluded.body,state=excluded.state,updated=excluded.updated
                 WHERE excluded.updated>=job_runs.updated''',(self.user,key,kind,encoded,state,at))
 
-    def observe(self, now, *, signal_date, broker_checked_at, connected, funds, holdings, history, reason=None, personal_holdings=None):
+    def observe(self, now, *, signal_date, broker_checked_at, connected, funds, holdings, history, reason=None, personal_holdings=None, adjustedSymbols=None):
         """Trusted job input; explicitly select display fields, never raw secrets.
 
         Holdings and history come from the actual ledger, personal quantities
@@ -184,7 +184,9 @@ class Operations:
             raise ValueError('Invalid observation')
         def selected(row,keys):
             return {k:row.get(k) for k in keys}
-        data=dict(signal_date=signal_date,broker_checked_at=stamp(broker_checked_at) if broker_checked_at else None,
+        from .strategy import adjusted_symbols
+        data=dict(signal_date=signal_date,adjustedSymbols=adjusted_symbols({'adjustedSymbols':adjustedSymbols} if adjustedSymbols is not None else {}),
+                  broker_checked_at=stamp(broker_checked_at) if broker_checked_at else None,
                   connected=connected,funds=selected(funds or {},('eligible_strategy_cash_paise','eligible_broker_cash_paise','equity_paise')),
                   holdings=[selected(r,('symbol','sector','quantity','personal_quantity','basis','bought','active_ema','action')) for r in holdings] if holdings is not None else None,
                   history=[selected(r,('date','type','symbol','quantity','price','fees','realized')) for r in history] if history is not None else None,
@@ -204,7 +206,8 @@ class Operations:
         for h in snapshot['positions']:
             symbol=h['symbol'];d=decisions.get(symbol,{})
             positions.append({**h,'personal_quantity':personal.get(symbol),'active_ema':d.get('active_ema'),'action':d.get('action')})
-        self.observe(now,signal_date=(signal_plan or {}).get('signal_date'),broker_checked_at=broker_checked_at,
+        self.observe(now,signal_date=(signal_plan or {}).get('signal_date'),
+                     adjustedSymbols=(signal_plan or {}).get('adjustedSymbols'),broker_checked_at=broker_checked_at,
                      connected=connected,funds=funds,holdings=positions,history=snapshot['transactions'],reason=reason,
                      personal_holdings=[{'symbol':s,'quantity':q} for s,q in sorted(personal.items()) if q>0] if personal_quantities is not None else None)
 
@@ -325,6 +328,11 @@ class Operations:
         user=escape(self.user.capitalize());mode=escape(plan['mode']);at=now.astimezone(IST)
         lines=[self._header(f'📋 <b>TRINITY EXECUTOR — 15:10 Ticket Preview ({user})</b>',dry_run),
                '📊 <b>Trade Details</b>',f"Session {at.strftime('%d %b %Y')} | {escape(plan.get('product','CNC'))}"]
+        adjusted=plan.get('adjustedSymbols',[])
+        if adjusted:
+            shown=', '.join(escape(s) for s in adjusted[:20])
+            if len(adjusted)>20:shown+=f' (+{len(adjusted)-20} more)'
+            lines.append('ℹ️ Adjusted-price advisory: '+shown+' · Verified feed accepted')
         recommendations=plan.get('recommendations',[])
         if recommendations:
             lines.append('💎 <b>Three Gems — BUY recommendations</b> · signal '+escape(str(plan.get('signal_date') or 'Not observed')))
@@ -354,7 +362,7 @@ class Operations:
         else:lines.append('⏸ <b>Status: Paused</b>')
         lines.append(f"⚙️ Mode: {mode} · 🕒 Preview Generated: {at.strftime('%H:%M:%S')} IST")
         lines.append('Verification only — no approval or order.' if dry_run else 'Review current version in Royal Gold. No order submitted by this message.')
-        batch=sha256(json.dumps({'mode':plan['mode'],'recommendations':recommendations,'allocation':plan.get('allocated_capital_paise'),'eligible_cash':plan.get('eligible_buy_cash_paise'),'broker_cash':plan.get('broker_cash_cap_paise'),'ledger_cash':plan.get('strategy_ledger_cash_paise'),'proposed_allocation':plan.get('proposed_allocation_paise'),'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','reference_cmp','order_type','state')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
+        batch=sha256(json.dumps({'mode':plan['mode'],'adjustedSymbols':adjusted,'recommendations':recommendations,'allocation':plan.get('allocated_capital_paise'),'eligible_cash':plan.get('eligible_buy_cash_paise'),'broker_cash':plan.get('broker_cash_cap_paise'),'ledger_cash':plan.get('strategy_ledger_cash_paise'),'proposed_allocation':plan.get('proposed_allocation_paise'),'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','reference_cmp','order_type','state')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
         return self.deliver(('dry:' if dry_run else '')+'ticket:'+plan['trade_date']+':'+batch,'\n'.join(lines),now,resolve=resolve,send=send,html=True)
 
     def reapproval_message(self,old,new,now,*,resolve,send,dry_run=False):
@@ -891,6 +899,7 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
         if job=='prepare':
             if day not in sessions or not time(15,10)<=t<time(15,20) or prepare is None:raise ValueError('No verified preparation window/evidence')
             view=prepare(store);result['tickets']=len(view['tickets'])
+            result['adjustedSymbols']=list(view.get('adjustedSymbols',[]))
             if send is not None:ops.ticket_message(view,clock(),resolve=resolve,send=send,dry_run=not enabled)
             outcome,reason='OK','Prepared private preview' if enabled else 'Prepared private preview; live locked'
         elif job=='execute':

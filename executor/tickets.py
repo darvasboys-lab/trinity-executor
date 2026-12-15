@@ -278,7 +278,8 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
             quantity=t['quantity'] if t else 0,
             reason=None if t else ('Paused' if mode=='Paused' else reasons.get(s,'Already processed or committed this session'))))
     return dict(user=user,trade_date=plan['trade_date'],signal_date=plan['signal_date'],equity_paise=equity,
-                ledger_revision=plan['ledger_revision'],strategy_ledger_cash_paise=cash,
+                ledger_revision=plan['ledger_revision'],adjustedSymbols=list(plan.get('adjustedSymbols',[])),
+                strategy_ledger_cash_paise=cash,
                 broker_cash_cap_paise=eligible_broker_cash_paise,sizing_equity_paise=sizing_equity,
                 proposed_allocation_paise=extra,allocated_capital_paise=allocation,
                 eligible_buy_cash_paise=initial_available,remaining_buy_cash_paise=available,

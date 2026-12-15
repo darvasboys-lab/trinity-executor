@@ -159,9 +159,9 @@ def test_observation_uses_existing_actual_ledger(env):
     from types import SimpleNamespace
     snap={'positions':[dict(symbol='ABC',sector='Auto',quantity=28,basis=3000,bought='2026-12-15')], 'transactions':[dict(date='2026-12-15',type='buy',symbol='ABC',quantity=28,price=100,fees=5)]}
     portfolio=SimpleNamespace(user='udit',ledger=SimpleNamespace(snapshot=lambda:snap))
-    signal={'signal_date':'2026-12-14','holdings':[{'symbol':'ABC','active_ema':20,'action':'HOLD'},{'symbol':'MODEL','active_ema':30}]}
+    signal={'signal_date':'2026-12-14','adjustedSymbols':['INDPRUD'],'holdings':[{'symbol':'ABC','active_ema':20,'action':'HOLD'},{'symbol':'MODEL','active_ema':30}]}
     u.observe_account(portfolio,NOW,signal_plan=signal,broker_checked_at=None,connected=None,funds={},personal_quantities={'ABC':2,'YESBANK':2})
-    out=u.view(NOW)['observation'];assert len(out['holdings'])==1 and out['holdings'][0]['symbol']=='ABC'
+    out=u.view(NOW)['observation'];assert out['adjustedSymbols']==['INDPRUD'];assert len(out['holdings'])==1 and out['holdings'][0]['symbol']=='ABC'
     assert out['holdings'][0]['personal_quantity']==2 and out['history'][0]['quantity']==28
     assert out['personal_holdings']==[{'symbol':'ABC','quantity':2},{'symbol':'YESBANK','quantity':2}]
     with pytest.raises(ValueError):a.observe_account(portfolio,NOW,signal_plan=signal,broker_checked_at=None,connected=None,funds={},personal_quantities={})
@@ -275,3 +275,17 @@ def test_unfunded_three_gems_telegram_message(env):
     assert 'Three Gems' in message and all(s in message for s in ('GEM1','GEM2','GEM3'))
     assert '₹20,000.00' in message and message.count('Qty 0')==3 and '₹6,666.66' in message
     assert 'Awaiting actual portfolio funding' in message and 'No eligible BUY or SELL tickets' in message
+
+
+def test_adjusted_advisory_in_ticket_message_and_job_result(env):
+    from executor.jobs import production_job
+    from executor.account_store import AccountStore
+    root,auth,u,_=env;calls=[]
+    plan=dict(user='udit',trade_date='2026-12-15',mode='Manual Approval',tickets=[],
+              adjustedSymbols=['INDPRUD'])
+    result=production_job(AccountStore(root,'udit'),'prepare',clock=lambda:NOW,
+        sessions={'2026-12-15'},prepare=lambda store:plan,
+        resolve=lambda user:pairing(auth,user),send=lambda chat,body:calls.append(body))
+    assert result['outcome']=='OK' and result['adjustedSymbols']==['INDPRUD']
+    assert result['real_order_mutations']==0
+    assert any('Adjusted-price advisory: INDPRUD' in body for body in calls)

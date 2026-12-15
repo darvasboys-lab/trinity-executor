@@ -1,0 +1,5 @@
+# Verified feed adjusted-symbol advisory
+
+Production regression: a verified CURRENT feed with VERIFIED vault and adjustedSymbols=['INDPRUD'] previously failed the blanket flag check. The flag is now informational for the feed as a whole; retained, preview, prelaunch, refreshIssue, stale dates, unverified vaults, archive/rank/mark mismatches and malformed advisory data remain fail-closed. The advisory is carried in the strategy plan, persisted ticket preview, observation schema and preparation result, and shown in Telegram and Tickets. No ticket terms or allocation change for unrelated stocks. Existing affected holdings use Trinity's own symbol-level WAIT rule for revised historical prices; unrelated candidates continue. Current sealed ranking for new candidates is unchanged. The dashboard's separate model withholding is not changed.
+
+Based on latest deployed d74a14e, preserving changes after 6c524216. No edits to the dashboard repository or installed VM source. No broker requests in tests. Both hard locks remain unset.
