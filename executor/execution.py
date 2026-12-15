@@ -1,4 +1,4 @@
-"""Phase 06 order lifecycle; injected offline broker only, no network wiring."""
+"""Durable order lifecycle and Dhan v2 contract; reviewed release gate hard-locked."""
 from datetime import time, timedelta
 from concurrent.futures import ThreadPoolExecutor, wait
 from decimal import Decimal
@@ -40,7 +40,53 @@ def phase10_authorization(store):
                 evidence='PRESENT_UNREVIEWED'
         except Exception:
             pass  # no secrets or operator paths in status
+    result=cnc_authorization(store)
+    if result['authorization_evidence']!='ABSENT':return result
     return {'enabled':False,'phase':9,'authorization_evidence':evidence,'reason':'PHASE_09_HARD_LOCK'}
+
+
+# A future separately audited release must bind this constant to its reviewed
+# commit. No environment variable, HTTP request or marker alone can unlock it.
+LIVE_CNC_RELEASE = None
+
+
+def route_fingerprint(store):
+    from .dhan import account_route, credentials, routed
+    cfg=credentials(store);route=account_route(store);route.check_identity(cfg)
+    routed(store,cfg,None)  # validate private proxy authentication, never hash secrets
+    body=[route.user,route.client_id,route.mode,route.expected_ip,route.local_address,route.proxy]
+    return sha256(json.dumps(body,separators=(',',':')).encode()).hexdigest()
+
+
+def cnc_authorization(store, *, fixture_release=None):
+    """Account/route/release-bound marker. Fixture approval is never live approval."""
+    from .account_store import _check_file
+    from .dhan import credentials
+    root=store.db.parent.parent.parent
+    path=store.db.parent/'LIVE_CNC_APPROVED.local.json'
+    evidence='ABSENT';enabled=False
+    if path.exists() or path.is_symlink():
+        evidence='INVALID'
+        try:
+            _check_file(path)
+            if path.stat().st_size>4096:raise ValueError('Invalid authorization')
+            data=json.loads(path.read_text());cfg=credentials(store)
+            if (set(data)!={'phase','user','client_id','route_sha256','release_sha','approved'} or
+                data['phase']!=10 or data['user']!=store.db.parent.name or data['client_id']!=cfg['client_id'] or
+                data['route_sha256']!=route_fingerprint(store) or data['approved'] is not True or
+                not isinstance(data['release_sha'],str) or len(data['release_sha'])!=40 or
+                any(c not in '0123456789abcdef' for c in data['release_sha'])):raise ValueError('Invalid authorization')
+            evidence='PRESENT_UNREVIEWED'
+            rehearsal=(root/'DRY_RUN').exists() or root.parent.name=='rehearsal'
+            if fixture_release is not None:
+                marker=root/'DRY_RUN';_check_file(marker)
+                enabled=(root.parent.name=='rehearsal' and marker.read_text()=='trinity-isolated-verification-v1\n' and data['release_sha']==fixture_release)
+            else:
+                enabled=bool(not rehearsal and LIVE_CNC_RELEASE and data['release_sha']==LIVE_CNC_RELEASE)
+            if enabled:evidence='FIXTURE_APPROVED' if fixture_release is not None else 'APPROVED'
+        except Exception:pass
+    return {'enabled':enabled,'phase':10 if enabled else 9,'authorization_evidence':evidence,
+            'reason':'FIXTURE_ONLY' if enabled and fixture_release else 'APPROVED' if enabled else 'PHASE_09_HARD_LOCK'}
 
 
 def payload(ticket, correlation, client_id, tick):
@@ -525,3 +571,120 @@ def normalize_order_report(row, trades, client_id, correlation):
         clean.append(dict(ref=ref,quantity=n,price_paise=paise(t['tradedPrice']),exchange_time=stamp))
     if sum(t['quantity'] for t in clean)!=filled:raise ValueError('Incomplete trade evidence')
     return dict(client_id=client_id,correlation=corr,order_id=oid,security_id=sid,side=side,quantity=qty,filled=filled,status=status,trades=clean)
+
+
+class DhanLiveOrderAdapter(DhanOrderFixtureAdapter):
+    """V2 wire contract. Phase 09 real transport is strictly GET-only.
+
+    The mutation contract is executable only through explicit MockTransport,
+    an isolated rehearsal marker and a route-bound fixture authorization file.
+    Real mutations require a separately reviewed source release and matching
+    operator authorization; this source snapshot leaves the release unset.
+    """
+    def __init__(self,store,transport=None,*,fixture_release=None):
+        import httpx
+        from .dhan import credentials,routed
+        self.store=store;self.user=store.db.parent.name;cfg=credentials(store)
+        self.client_id=cfg['client_id'];self.token=cfg.get('access_token')
+        if not isinstance(self.token,str) or not self.token:raise ValueError('Missing account token')
+        self.transport=routed(store,cfg,transport)
+        self.route_fingerprint=route_fingerprint(store)
+        self.fixture_release=fixture_release
+        self._observed=set()
+        if fixture_release is not None and not isinstance(transport,httpx.MockTransport):
+            raise ValueError('Fixture authorization requires mock transport')
+
+    def _mutation_allowed(self):
+        import httpx
+        from .account_store import _check_file
+        # Never permit an AccountRoute or arbitrary real transport to mutate
+        # in Phase 09, even if a correct authorization file is present.
+        try:
+            if route_fingerprint(self.store)!=self.route_fingerprint:return False
+        except Exception:return False
+        if not isinstance(self.transport,httpx.MockTransport):
+            # No live transport unless the separately reviewed source release
+            # AND the exact account/route-bound approval both permit it.
+            from .dhan import AccountRoute
+            return isinstance(self.transport,AccountRoute) and cnc_authorization(self.store)['enabled']
+        return bool(self.fixture_release and cnc_authorization(self.store,fixture_release=self.fixture_release)['enabled'])
+
+    def _call(self,method,path,body=None):
+        import httpx
+        import re
+        from .dhan import API,AccountRoute
+        read=method=='GET' and (path in ('/orders','/trades') or re.fullmatch(r'/(?:orders/(?:correlation|external)|trades)/[A-Za-z0-9_-]{1,80}',path))
+        mutation=(method=='POST' and path=='/orders') or (method=='DELETE' and re.fullmatch(r'/orders/[A-Za-z0-9_-]{1,80}',path))
+        if not read and not (mutation and self._mutation_allowed()):raise PermissionError('PHASE_09_HARD_LOCK')
+        selected=self.transport.transport() if isinstance(self.transport,AccountRoute) else self.transport
+        if selected is None:raise ValueError('Account route required')
+        try:
+            with httpx.Client(transport=selected,trust_env=False,follow_redirects=False,timeout=5) as c:
+                return c.request(method,API+path,headers={'access-token':self.token,'client-id':self.client_id,'Content-Type':'application/json'},content=body)
+        except httpx.HTTPError:raise RuntimeError('Broker response unavailable') from None
+
+    def place(self,request):
+        if not self._mutation_allowed():raise PermissionError('PHASE_09_HARD_LOCK')
+        side=request.get('transactionType')
+        if (request.get('dhanClientId')!=self.client_id or side not in ('BUY','SELL') or
+            request.get('exchangeSegment')!='NSE_EQ' or request.get('productType')!='CNC' or
+            request.get('orderType')!=('LIMIT' if side=='BUY' else 'MARKET') or
+            request.get('validity')!='DAY' or request.get('afterMarketOrder') is not False or
+            type(request.get('quantity')) is not int or request['quantity']<=0):raise ValueError('Invalid order terms')
+        self._key(request['correlationId'])
+        r=self._call('POST','/orders',order_json(request))
+        try:data=r.json()
+        except ValueError:raise RuntimeError('Submission acceptance uncertain') from None
+        if not isinstance(data,dict):raise RuntimeError('Submission acceptance uncertain')
+        if r.status_code in (200,201,400,401,403,422) and data.get('orderStatus')=='REJECTED' and not data.get('orderId'):
+            raise DefiniteRejection()
+        if r.status_code not in (200,201,202) or broker_error_body(data):raise RuntimeError('Submission acceptance uncertain')
+        if ('dhanClientId' in data and str(data['dhanClientId'])!=self.client_id) or ('correlationId' in data and data['correlationId']!=request['correlationId']):raise ValueError('Foreign acknowledgement')
+        return self._key(data['orderId'])
+
+    @staticmethod
+    def _rows(response, *, single=False):
+        if response.status_code!=200:raise RuntimeError('Broker observation unavailable')
+        try:data=response.json()
+        except ValueError:raise RuntimeError('Broker observation unavailable') from None
+        if broker_error_body(data):raise RuntimeError('Broker observation unavailable')
+        if single and isinstance(data,dict):data=[data]
+        if not isinstance(data,list) or any(not isinstance(x,dict) for x in data):raise ValueError('Unexpected broker observation')
+        return data
+
+    def lookup(self,correlation):
+        corr=self._key(correlation)
+        rows=[]
+        # Dhan's documented v2 route is /external; also support the requested
+        # /correlation spelling. Fallback is a read only, never a repeat send.
+        for prefix in ('/orders/correlation/','/orders/external/'):
+            r=self._call('GET',prefix+corr)
+            if r.status_code in (404,405):continue
+            rows=self._rows(r,single=True)
+            if rows:break
+        if not rows:
+            book=self._rows(self._call('GET','/orders'))
+            if any(str(x.get('dhanClientId'))!=self.client_id for x in book):raise ValueError('Foreign order book')
+            rows=[x for x in book if x.get('correlationId')==corr]
+        if not rows:return None
+        if len(rows)!=1:raise ValueError('Ambiguous correlation evidence')
+        row=rows[0];oid=self._key(row['orderId'])
+        # Validate the order identity before requesting any trade details.
+        if str(row.get('dhanClientId'))!=self.client_id or row.get('correlationId')!=corr:raise ValueError('Foreign order evidence')
+        report=normalize_order_report(row,self._rows(self._call('GET','/trades/'+oid)),self.client_id,corr)
+        self._observed.add(oid)
+        return report
+
+    def cancel(self,order_id):
+        if not self._mutation_allowed():raise PermissionError('PHASE_09_HARD_LOCK')
+        oid=self._key(order_id)
+        # Existing durable journal may bind a known ACK even after restart.
+        if oid not in self._observed and not any(r['order_id']==oid and r['client_id']==self.client_id and r['state'] in OPEN for r in ExecutionJournal(self.store).orders()):raise ValueError('Unbound cancellation')
+        r=self._call('DELETE','/orders/'+oid)
+        if r.status_code not in (200,202):raise RuntimeError('Cancellation acceptance uncertain')
+        if not r.content:return True
+        try:data=r.json()
+        except ValueError:raise RuntimeError('Cancellation acceptance uncertain') from None
+        if not isinstance(data,dict):raise RuntimeError('Cancellation acceptance uncertain')
+        if ('dhanClientId' in data and str(data['dhanClientId'])!=self.client_id) or ('orderId' in data and data['orderId']!=oid):raise ValueError('Foreign cancellation acknowledgement')
+        return not broker_error_body(data)

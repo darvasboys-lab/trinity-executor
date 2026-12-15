@@ -794,7 +794,46 @@ def reconcile_daybook(portfolio,reader,*,trade_timezone):
     result=portfolio.sync_confirmed({},trade_timezone=trade_timezone)
     return {**result,'unresolved_orders':unresolved}
 
-def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None, maintain=None, resolve=None, send=None):
+def authorized_cnc_job(journal, broker, job, *, clock, sessions, load_current=None, collect_inputs=None, resolve=None, send=None):
+    """Same journal and bounded lifecycle for explicitly authorized adapter.
+
+    Fixture transport is independently gated inside the adapter; the production
+    caller is unreachable while the reviewed source release is unset.
+    """
+    from .execution import DhanLiveOrderAdapter, OfflineExecutor
+    from .tickets import TicketConflict
+    if not isinstance(broker,DhanLiveOrderAdapter) or not broker._mutation_allowed():
+        raise PermissionError('PHASE_09_HARD_LOCK')
+    ops=Operations(journal.store);dry=broker.fixture_release is not None
+    def notify(user,event):
+        if user!=journal.user or send is None:raise ValueError('Private delivery unavailable')
+        if not ops.incomplete_sell(event,clock(),resolve=resolve,send=send,dry_run=dry):raise DeliveryRejected()
+    def reapproval(old,new,at):
+        if send is not None:ops.reapproval_message(old,new,at,resolve=resolve,send=send,dry_run=dry)
+    engine=OfflineExecutor(journal,broker,notify,clock,on_reapproval=reapproval)
+    if job=='execute':
+        now=clock().astimezone(IST)
+        if now.date().isoformat() not in sessions or not time(15,20)<=now.time()<time(15,25) or load_current is None or collect_inputs is None:
+            raise ValueError('No verified execution window or evidence')
+        # Resolve earlier ambiguous sends without placing a replacement.
+        engine.poll()
+        attempted=0;blocked=0
+        for t in execution_candidates(journal,clock()):
+            if not broker._mutation_allowed():break
+            try:
+                engine.submit_current(t['version'],load_current=load_current,collect_inputs=collect_inputs);attempted+=1
+            except (TicketConflict,ValueError,DhanError):blocked+=1
+        result={'processed_candidates':attempted,'blocked_candidates':blocked}
+    elif job=='cutoff':
+        engine.cutoff();result={'tracked_orders':len(journal.orders())}
+    else:raise ValueError('Unknown execution job')
+    if send is not None:
+        try:ops.order_notices(journal,clock(),resolve=resolve,send=send,dry_run=dry)
+        except Exception:pass
+    return result
+
+
+def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None, maintain=None, resolve=None, send=None, live_runner=None):
     """Pre-live scheduled command path. No place/modify/cancel adapter exists.
 
     Actual read-only preparation and confirmed-evidence accounting are wired by
@@ -808,6 +847,7 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
     now=clock().astimezone(IST);day=now.date().isoformat();t=now.time()
     ops=Operations(store);journal=ExecutionJournal(store)
     outcome='FAILED';reason='Unavailable';result={'live_authorization':phase10_authorization(store)}
+    enabled=result['live_authorization']['enabled'];entered=False
     try:
         if job=='prepare':
             if day not in sessions or not time(15,10)<=t<time(15,20) or prepare is None:raise ValueError('No verified preparation window/evidence')
@@ -817,12 +857,16 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
         elif job=='execute':
             if day not in sessions or not time(15,20)<=t<time(15,25):raise ValueError('No verified execution window')
             result['eligible_tickets']=len(execution_candidates(journal,now))
-            reason='LOCKED: Phase 10 not authorized; zero submissions'
+            if enabled and live_runner is not None:
+                entered=True;result.update(live_runner(store,job));outcome,reason='OK','Authorized execution lifecycle checked'
+            else:reason='LOCKED: Phase 10 not authorized; zero submissions'
         elif job=='cutoff':
             orders=[r for r in journal.orders() if r['trade_date']<day or (r['trade_date']==day and t>=time(15,25))]
             result['open_orders']=sum(r['state'] in OPEN for r in orders)
             result['incomplete_sells']=sum(r['side']=='SELL' and r['filled']<r['quantity'] and r['state']!='NOT_SENT' for r in orders)
-            reason='LOCKED: no live cancellation adapter; verify pending broker orders independently'
+            if enabled and live_runner is not None:
+                entered=True;result.update(live_runner(store,job));outcome,reason='OK','Authorized cutoff lifecycle checked'
+            else:reason='LOCKED: verify pending broker orders independently'
         elif job=='reconcile':
             if reconcile is None or (t<time(15,30) and not any(r['trade_date']<day for r in journal.orders())):raise ValueError('No reconciliation window/evidence')
             result.update(reconcile(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') or result.get('unresolved_orders') or result.get('book_unavailable') else 'OK'
@@ -840,7 +884,9 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
         try:ops.flush_notices(at,resolve=resolve,send=send,dry_run=True);ops.order_notices(journal,at,resolve=resolve,send=send,dry_run=True)
         except Exception:pass  # notification failure is independent of job status
     ops.heartbeat(at,at+timedelta(minutes=2),job=job,outcome=outcome)
-    return {'user':journal.user,'job':job,'outcome':outcome,'reason':reason,'live_enabled':False,'real_order_mutations':0,**result}
+    # Never claim zero mutations for an entered live transport path whose
+    # actual broker outcome may be uncertain. Current release cannot enter it.
+    return {'user':journal.user,'job':job,'outcome':outcome,'reason':reason,'live_enabled':enabled,'real_order_mutations':None if entered else 0,**result}
 
 
 def production_cli(args):
@@ -854,7 +900,7 @@ def production_cli(args):
     from .dhan import credentials, reader_for_account, account_route
     from .instruments import parse_master
     from .portfolio import PortfolioJournal, cnc_fee_estimate
-    from .tickets import prepare_dhan_current, TicketJournal
+    from .tickets import prepare_dhan_current, collect_dhan_inputs, TicketJournal
     from .trinity_source import module_at, private
     import sys
     clock=lambda:datetime.now(timezone.utc)
@@ -871,16 +917,14 @@ def production_cli(args):
         parents={p.resolve().parent for p in args.calendar}
         if len(parents)!=1:raise SystemExit('One reviewed calendar directory required')
         os.environ['TRINITY_CALENDAR_DIR']=str(parents.pop())
-    if args.job in ('prepare','reconcile','maintenance'):
+    def portfolio(store):
         app=Path(args.active_app).resolve(strict=True);base=Path(args.accounts).absolute()
-        # Trust only operator-selected installed source. UserLedger imports the
-        # exact auth module during connect; do not import an unrelated checkout.
+        # Existing UserLedger is the sole actual accounting destination.
         sys.modules['trinity_auth']=module_at(app/'trinity_auth.py','trinity_auth')
         ledger_module=module_at(app/'trinity_ledger.py','executor_job_ledger')
-        def portfolio(store):
-            user=store.db.parent.name
-            private(base,True);private(base/user,True);private(base/user/'portfolio.sqlite3')
-            return PortfolioJournal(store,ledger_module.UserLedger(user,base=base))
+        user=store.db.parent.name
+        private(base,True);private(base/user,True);private(base/user/'portfolio.sqlite3')
+        return PortfolioJournal(store,ledger_module.UserLedger(user,base=base))
     def evidence(store,*,required=True):
         if args.evidence_dir is None:
             if required:raise ValueError('Reviewed normalized account evidence required')
@@ -892,31 +936,44 @@ def production_cli(args):
         if data.get('verified') is not True or data.get('user')!=store.db.parent.name or data.get('client_id')!=cfg['client_id']:
             raise ValueError('Account evidence mismatch')
         return data
-    if args.job=='prepare':
+    def reviewed_master():
         path=args.root/'data'/'scrip_master.csv';_check_file(path);raw=path.read_bytes()
-        if sha256(raw).hexdigest()!=args.master_sha256:raise SystemExit('Reviewed master hash required')
-        master=parse_master(raw.decode('utf-8-sig'))
-        if args.trade_timezone is None:raise SystemExit('Verified quote timezone required')
-        def prepare(store):
-            p=portfolio(store);data=evidence(store,required=False)
-            def eligibility(user,plan,reader):
-                if args.evidence_dir is None:
-                    snap=p.ledger.snapshot();own=p.ownership(snap)
-                    Operations(store).ownership_notice(own['owned'],{r['symbol']:r['quantity'] for r in snap['positions']},clock())
-                    return live_eligibility(p,plan,reader,master,clock=clock)
-                at=datetime.fromisoformat(data['observed_at']);now=clock()
-                if not aware(at) or not 0<=(now-at).total_seconds()<=5 or at.astimezone(IST).date().isoformat()!=plan['trade_date']:
-                    raise ValueError('Current normalized cash/ownership evidence required')
-                reader.verify_identity()
-                snap=p.ledger.snapshot();own=p.ownership(snap)
-                Operations(store).ownership_notice(own['owned'],{r['symbol']:r['quantity'] for r in snap['positions']},now)
-                eligible=cap_reviewed_cash(p.eligibility(**data['eligibility']),reader)
-                if not 0<=(clock()-at).total_seconds()<=5:
-                    raise ValueError('Reviewed evidence expired during broker read')
-                return eligible
-            return prepare_dhan_current(p,args.active_app,args.accounts,master=master,eligibility=eligibility,
-                fee_reserve=cnc_fee_estimate,max_quote_age_seconds=5,trade_timezone=args.trade_timezone,clock=clock)
-    else:prepare=None
+        if sha256(raw).hexdigest()!=args.master_sha256:raise ValueError('Reviewed master hash required')
+        if args.trade_timezone is None:raise ValueError('Verified quote timezone required')
+        return parse_master(raw.decode('utf-8-sig'))
+    def eligibility_for(p,master,plan,reader,data):
+        snap=p.ledger.snapshot();own=p.ownership(snap)
+        Operations(p.store).ownership_notice(own['owned'],{r['symbol']:r['quantity'] for r in snap['positions']},clock())
+        if args.evidence_dir is None:return live_eligibility(p,plan,reader,master,clock=clock)
+        at=datetime.fromisoformat(data['observed_at']);now=clock()
+        if not aware(at) or not 0<=(now-at).total_seconds()<=5 or at.astimezone(IST).date().isoformat()!=plan['trade_date']:
+            raise ValueError('Current normalized cash/ownership evidence required')
+        reader.verify_identity();eligible=cap_reviewed_cash(p.eligibility(**data['eligibility']),reader)
+        if not 0<=(clock()-at).total_seconds()<=5:raise ValueError('Reviewed evidence expired during broker read')
+        return eligible
+    def prepare(store):
+        p=portfolio(store);data=evidence(store,required=False);master=reviewed_master()
+        return prepare_dhan_current(p,args.active_app,args.accounts,master=master,
+            eligibility=lambda user,plan,reader:eligibility_for(p,master,plan,reader,data),
+            fee_reserve=cnc_fee_estimate,max_quote_age_seconds=5,trade_timezone=args.trade_timezone,clock=clock)
+    def live_runner(store,job):
+        from .execution import DhanLiveOrderAdapter,ExecutionJournal,cnc_authorization
+        from .trinity_source import load_plan
+        # Defense in depth: no adapter construction for default-locked accounts.
+        if not cnc_authorization(store)['enabled']:raise PermissionError('PHASE_09_HARD_LOCK')
+        adapter=DhanLiveOrderAdapter(store)
+        if job=='cutoff':
+            return authorized_cnc_job(ExecutionJournal(store),adapter,job,clock=clock,sessions=sessions,resolve=resolve,send=send)
+        parents={p.resolve().parent for p in args.calendar}
+        if len(parents)!=1:raise ValueError('One reviewed calendar directory required')
+        os.environ['TRINITY_CALENDAR_DIR']=str(parents.pop())
+        p=portfolio(store);master=reviewed_master()
+        def collect(user,plan):
+            reader=reader_for_account(store);data=evidence(store,required=False)
+            eligible=eligibility_for(p,master,plan,reader,data)
+            return collect_dhan_inputs(reader,plan,master=master,eligible=eligible,fee_reserve=cnc_fee_estimate,
+                         max_quote_age_seconds=5,trade_timezone=args.trade_timezone,clock=clock)
+        return authorized_cnc_job(p,adapter,job,clock=clock,sessions=sessions,load_current=lambda u,d:load_plan(args.active_app,args.accounts,u,d),collect_inputs=collect,resolve=resolve,send=send)
     def reconcile(store):
         p=portfolio(store);data=evidence(store,required=False)
         if data.get('reports'):
@@ -954,7 +1011,7 @@ def production_cli(args):
     if args.send_private:
         send=TelegramSender(os.environ.get('TRINITY_TELEGRAM_TOKEN',''));resolve=lambda user:pairing(args.auth_dir,user)
     def run(user):
-        try:return production_job(AccountStore(args.root,user),args.job,clock=clock,sessions=sessions,prepare=prepare,reconcile=reconcile,maintain=maintain,resolve=resolve,send=send)
+        try:return production_job(AccountStore(args.root,user),args.job,clock=clock,sessions=sessions,prepare=prepare,reconcile=reconcile,maintain=maintain,resolve=resolve,send=send,live_runner=live_runner)
         except Exception:return {'user':user,'job':args.job,'outcome':'FAILED','reason':'Private account unavailable','live_enabled':False,'real_order_mutations':0}
     with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(run,('udit','aman')))
     if args.job=='maintenance' and time(17)<=clock().astimezone(IST).time()<time(18):

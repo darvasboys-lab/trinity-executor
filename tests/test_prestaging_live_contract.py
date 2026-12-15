@@ -12,7 +12,7 @@ import pytest
 
 from executor.account_store import AccountStore
 from executor.dhan import DhanReader,DhanError,normalize_delivery,external_commitments
-from executor.execution import ExecutionJournal,OfflineExecutor,DefiniteRejection,payload
+from executor.execution import DhanLiveOrderAdapter,ExecutionJournal,OfflineExecutor,DefiniteRejection,payload,cnc_authorization,route_fingerprint
 from executor.instruments import Instrument
 from executor.jobs import live_eligibility,reconcile_daybook,rehearsal_root,Operations,production_cli
 from executor.portfolio import cnc_fee_estimate,delivery_quantity
@@ -116,6 +116,95 @@ def test_reconcile_daybook_matches_actual_ledger_and_ignores_external(ledgers):
     assert j.ledger.snapshot()==snap
 
 
+@pytest.fixture
+def authorized(tmp_path):
+    parent=tmp_path/'rehearsal';parent.mkdir(mode=0o700)
+    root=rehearsal_root(parent/'executor',create=True);store=AccountStore(root,'udit')
+    route_config(store);store.save_credentials(b'{"client_id":"101","access_token":"fixture"}')
+    p=store.db.parent/'LIVE_CNC_APPROVED.local.json';p.write_text(json.dumps(dict(phase=10,user='udit',client_id='101',route_sha256=route_fingerprint(store),release_sha='a'*40,approved=True)));p.chmod(0o600)
+    return store
+
+
+def test_mock_authorized_lifecycle_with_fallback_and_market_sell(authorized):
+    calls=[];data={};rows=[];clock=[SEND];cancel=[False]
+    def handler(req):
+        calls.append((req.method,req.url.path));assert req.headers['client-id']=='101'
+        if req.method=='POST':
+            request=json.loads(req.content);assert request['orderType']=='MARKET' and request['price']==0
+            data.update(order('OID1',request['correlationId'],'A',1,'SELL',quantity=request['quantity'],filled=0,status='PENDING'))
+            return httpx.Response(200,json={'orderId':'OID1','orderStatus':'PENDING'})
+        if '/correlation/' in req.url.path or '/external/' in req.url.path:return httpx.Response(404)
+        if req.url.path=='/v2/orders':return httpx.Response(200,json=[data])
+        if req.method=='DELETE':cancel[0]=True;return httpx.Response(202)
+        if req.url.path=='/v2/trades/OID1':return httpx.Response(200,json=rows)
+        pytest.fail('Unexpected transport request')
+    adapter=DhanLiveOrderAdapter(authorized,httpx.MockTransport(handler),fixture_release='a'*40)
+    journal=ExecutionJournal(authorized);alerts=[];e=OfflineExecutor(journal,adapter,lambda u,r:alerts.append(r),lambda:clock[0])
+    t=ticket(journal,'SELL');send(e,t)
+    assert journal.orders()[0]['state']=='ACK'
+    data.update(orderStatus='PART_TRADED',filledQty=60,remainingQuantity=40);rows.append(trade(data,60,'T1',999));e.poll()
+    assert journal.orders()[0]['filled']==60
+    clock[0]=CUT;e.cutoff();assert cancel[0] and alerts[0]['remaining']==40
+    data.update(orderStatus='CANCELLED',filledQty=70,remainingQuantity=30);rows.append(trade(data,10,'T2',998));e.poll()
+    r=journal.orders()[0];assert r['state']=='CANCELLED' and r['filled']==70 and r['cancel_state']=='CONFIRMED'
+    assert sum(m=='POST' for m,_ in calls)==1 and sum(m=='DELETE' for m,_ in calls)==1
+
+
+@pytest.mark.parametrize('code,body,expected',[(200,{'orderStatus':'REJECTED'},DefiniteRejection),(400,{'orderStatus':'REJECTED'},DefiniteRejection),(503,{'orderStatus':'REJECTED'},RuntimeError),(200,{'errorCode':'DH-999'},RuntimeError)])
+def test_explicit_rejection_vs_unknown_no_retry(authorized,code,body,expected):
+    calls=[]
+    def handle(req):calls.append(req.method);return httpx.Response(code,json=body)
+    adapter=DhanLiveOrderAdapter(authorized,httpx.MockTransport(handle),fixture_release='a'*40)
+    p=payload(dict(product='CNC',side='BUY',quantity=2,security_id=1,limit_price='1020.0'),'corr','101',Decimal('.10'))
+    with pytest.raises(expected):adapter.place(p)
+    assert calls==['POST']
+
+
+@pytest.mark.parametrize('code,body,expected',[(200,{},True),(202,None,True),(200,{'errorCode':'DH-999'},False),(200,{'status':'failure'},False)])
+def test_cancel_acknowledgement_not_confirmation(authorized,code,body,expected):
+    adapter=DhanLiveOrderAdapter(authorized,httpx.MockTransport(lambda _:httpx.Response(code,json=body) if body is not None else httpx.Response(code)),fixture_release='a'*40)
+    adapter._observed.add('OID1');assert adapter.cancel('OID1') is expected
+
+
+def test_direct_adapter_lock_even_with_authorization(authorized,monkeypatch):
+    from executor.dhan import AccountRoute
+    def never(*a,**k):pytest.fail('Real route must not be opened')
+    monkeypatch.setattr(AccountRoute,'transport',never)
+    a=DhanLiveOrderAdapter(authorized)
+    p=payload(dict(product='CNC',side='BUY',quantity=2,security_id=1,limit_price='1020.0'),'corr','101',Decimal('.10'))
+    with pytest.raises(PermissionError):a.place(p)
+    with pytest.raises(PermissionError):a.cancel('OID1')
+    with pytest.raises(PermissionError):a._call('POST','/orders', '{}')
+    with pytest.raises(ValueError):DhanLiveOrderAdapter(authorized,fixture_release='a'*40)
+    m=DhanLiveOrderAdapter(authorized,httpx.MockTransport(never),fixture_release='b'*40)
+    with pytest.raises(PermissionError):m.place(p)
+
+
+def test_production_cli_execute_cutoff_locked(stores,tmp_path,monkeypatch,capsys):
+    from executor import jobs
+    from executor.dhan import AccountRoute
+    from argparse import Namespace
+    root,u,a=stores;route_config(u.store);u.store.save_credentials(b'{"client_id":"101","access_token":"fixture"}')
+    route_config(a.store,'connect_proxy',egress_proxy_url='https://proxy.example.test:8080');a.store.save_credentials(b'{"client_id":"202","access_token":"fixture"}')
+    for j in (u,a):
+        p=j.store.db.parent/'LIVE_CNC_APPROVED.local.json';p.write_text(json.dumps(dict(phase=10,user=j.user,client_id='101' if j.user=='udit' else '202',route_sha256=route_fingerprint(j.store),release_sha='a'*40,approved=True)));p.chmod(0o600)
+        j.store.set_mode('Automatic');prepare(j)
+    cal=tmp_path/'2026.json';cal.write_text('["2026-12-14","2026-12-15"]');cal.chmod(0o600)
+    class Clock(datetime):
+        at=SEND
+        @classmethod
+        def now(cls,tz=None):return cls.at.astimezone(tz) if tz else cls.at.replace(tzinfo=None)
+    monkeypatch.setattr(jobs,'datetime',Clock)
+    monkeypatch.setattr(AccountRoute,'transport',lambda *_:pytest.fail('Production locked job called broker'))
+    for job,now in [('execute',SEND),('cutoff',CUT)]:
+        Clock.at=now
+        args=Namespace(job=job,root=root,calendar=[cal],calendar_sha256=[hashlib.sha256(cal.read_bytes()).hexdigest()],send_private=False)
+        with pytest.raises(SystemExit):production_cli(args)
+        result=json.loads(capsys.readouterr().out)
+        assert all(not r['live_enabled'] and r['real_order_mutations']==0 and not r['live_authorization']['enabled'] for r in result)
+    assert not ExecutionJournal(u.store).orders() and not ExecutionJournal(a.store).orders()
+
+
 @pytest.mark.parametrize('job,when',[('prepare','15:10:00'),('execute','15:20:00'),('cutoff','15:25:00'),('reconcile','15:30:00'),('maintenance','17:00:00'),('backup','18:00:00')])
 def test_timer_and_service_templates(job,when):
     root=Path(__file__).resolve().parents[1]/'deploy';name='trinity-executor-'+job
@@ -132,3 +221,53 @@ def test_signed_realized_money():
     assert Operations._signed_money(73575)=='+₹735.75'
     assert Operations._signed_money(-50000)=='-₹500.00'
     assert Operations._signed_money(0)=='₹0.00'
+
+
+def test_route_bound_gate_and_read_only_status(authorized,tmp_path):
+    from test_g_audit import load_admin
+    p=authorized.db.parent/'LIVE_CNC_APPROVED.local.json'
+    assert cnc_authorization(authorized,fixture_release='a'*40)['enabled']
+    assert not cnc_authorization(authorized)['enabled']
+    assert not cnc_authorization(authorized,fixture_release='b'*40)['enabled']
+    data=json.loads(p.read_text());data['route_sha256']='0'*64;p.write_text(json.dumps(data))
+    assert not cnc_authorization(authorized,fixture_release='a'*40)['enabled']
+    module=load_admin();root=authorized.db.parent.parent.parent
+    before={x:x.read_bytes() for x in root.rglob('*') if x.is_file()}
+    out=module.phase10_status(root,'udit')
+    assert out['credentials_present'] and out['route_configured'] and not out['live_enabled'] and not out['import_confirmed']
+    assert before=={x:x.read_bytes() for x in root.rglob('*') if x.is_file()}
+    assert not module.phase10_status(tmp_path/'missing'/'executor','udit')['live_enabled']
+    assert not (tmp_path/'missing').exists()
+
+
+def test_authorized_runner_buy_timeout_reconcile_restart(authorized):
+    from executor.jobs import authorized_cnc_job
+    from test_tickets import inputs
+    from executor.tickets import Quote
+    from executor.execution import DhanLiveOrderAdapter
+    clock=[SEND];calls=[];rows=[];book={}
+    def transport(req):
+        calls.append((req.method,req.url.path))
+        if req.method=='POST':
+            body=json.loads(req.content);assert body['transactionType']=='BUY' and body['orderType']=='LIMIT' and body['price']==1020
+            book.update(order('ACK1',body['correlationId'],'B',2,quantity=body['quantity'],filled=0,status='PENDING',price=body['price']))
+            raise httpx.ReadTimeout('Fixture accepted then lost response')
+        if '/correlation/' in req.url.path:return httpx.Response(200,json=book) if book else httpx.Response(404)
+        if '/external/' in req.url.path:return httpx.Response(404)
+        if req.url.path=='/v2/orders':return httpx.Response(200,json=[book] if book else [])
+        if req.url.path=='/v2/trades/ACK1':return httpx.Response(200,json=rows)
+        pytest.fail('Unexpected transport request')
+    j=ExecutionJournal(authorized);t=ticket(j)
+    def current(user,day):return inputs()['plan']
+    def collect(user,plan):
+        x=inputs()
+        for k in ('user','mode','now','plan'):x.pop(k)
+        x['quotes']={s:Quote(q.security_id,q.segment,q.source,q.price,clock[0]-timedelta(seconds=2),clock[0]-timedelta(seconds=1)) for s,q in x['quotes'].items()}
+        return dict(x,observed_at=clock[0])
+    def adapter():return DhanLiveOrderAdapter(authorized,httpx.MockTransport(transport),fixture_release='a'*40)
+    result=authorized_cnc_job(j,adapter(),'execute',clock=lambda:clock[0],sessions={'2026-12-15'},load_current=current,collect_inputs=collect)
+    assert result['processed_candidates']==1 and j.orders()[0]['state']=='UNKNOWN'
+    reopened=ExecutionJournal(AccountStore(authorized.db.parent.parent.parent,'udit'))
+    book.update(orderStatus='TRADED',filledQty=t['quantity'],remainingQuantity=0);rows.append(trade(book,t['quantity']))
+    authorized_cnc_job(reopened,adapter(),'execute',clock=lambda:clock[0],sessions={'2026-12-15'},load_current=current,collect_inputs=collect)
+    assert reopened.orders()[0]['state']=='FILLED' and sum(m=='POST' for m,_ in calls)==1

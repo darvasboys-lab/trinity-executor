@@ -80,16 +80,57 @@ def configure_proxy(store,secret):
         store.save_credentials(json.dumps(cfg).encode())
 
 
+def phase10_status(root,user):
+    """Read-only readiness; never create a database, key, marker or broker call."""
+    import sqlite3
+    from contextlib import closing
+    from cryptography.fernet import Fernet
+    from executor.execution import phase10_authorization,route_fingerprint
+    root=Path(root).absolute();directory=root/'users'/user
+    out=dict(user=user,credentials_present=False,route_configured=False,import_confirmed=False,
+             live_enabled=False,authorization_evidence='ABSENT',readiness='REVIEW_REQUIRED')
+    try:
+        if root.name!='executor' or user not in ('udit','aman'):raise ValueError('Invalid account')
+        for path in (root,root/'users',directory):private(path,True)
+        class Reader:
+            db=directory/'executor.sqlite3';key=directory/'credentials.key'
+            def load_credentials(self):return decrypted
+        _check_file(Reader.db)
+        for suffix in ('-journal','-wal','-shm'):
+            try:_check_file(Path(str(Reader.db)+suffix))
+            except FileNotFoundError:pass
+        with closing(sqlite3.connect(Reader.db.as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
+            db.execute('PRAGMA query_only=ON')
+            row=db.execute('SELECT ciphertext FROM secrets WHERE id=1').fetchone()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owned_lots'").fetchone():
+                out['import_confirmed']=bool(db.execute("SELECT 1 FROM owned_lots WHERE user=? AND kind='IMPORT_MANIFEST' AND synced=1",(user,)).fetchone())
+            decrypted=None
+            if row:
+                _check_file(Reader.key);decrypted=Fernet(Reader.key.read_bytes()).decrypt(row[0])
+            store=Reader();cfg=credentials(store)
+            out['credentials_present']=bool(cfg.get('access_token') or (cfg.get('pin') and cfg.get('totp_secret')))
+            if out['credentials_present']:
+                route_fingerprint(store);out['route_configured']=True
+            gate=phase10_authorization(store);out['live_enabled']=gate['enabled'];out['authorization_evidence']=gate['authorization_evidence']
+    except Exception:pass
+    out['readiness']='LOCKED' if not out['live_enabled'] else 'REVIEW_REQUIRED'
+    return out
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=('import','final-fees','proxy-auth','resolve-delivery'))
+    p.add_argument('action',choices=('import','final-fees','proxy-auth','resolve-delivery','phase10-status'))
     p.add_argument('--root',required=True,type=Path);p.add_argument('--user',required=True,choices=('udit','aman'))
-    p.add_argument('--input',required=True,type=Path);p.add_argument('--sha256',required=True)
+    p.add_argument('--input',type=Path);p.add_argument('--sha256')
     p.add_argument('--active-app',type=Path);p.add_argument('--accounts',type=Path)
     p.add_argument('--master',type=Path);p.add_argument('--master-sha256')
     p.add_argument('--calendar',type=Path,action='append',default=[]);p.add_argument('--calendar-sha256',action='append',default=[])
     p.add_argument('--apply',action='store_true',help='Explicit operator authorization for local account writes')
     a=p.parse_args()
+    if a.action=='phase10-status':
+        if a.apply or a.input or a.sha256:p.error('Status is read-only; no application or input required')
+        print(json.dumps(phase10_status(a.root,a.user),sort_keys=True));return
+    if a.input is None or not a.sha256:p.error('Reviewed input and hash required')
     if not a.apply or (a.root/'DRY_RUN').exists() or a.root.parent.name=='rehearsal':p.error('Explicit application to a reviewed non-rehearsal runtime required')
     try:
         m=json.loads(reviewed_file(a.input,a.sha256));store=AccountStore(a.root,a.user)

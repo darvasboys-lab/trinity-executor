@@ -442,6 +442,20 @@ def normalize_dhan_quotes(snapshot, instruments, *, trade_timezone):
     return out
 
 
+def collect_dhan_inputs(reader,plan,*,master,eligible,fee_reserve,max_quote_age_seconds,trade_timezone,clock):
+    """Read fresh Dhan quotes after collecting independent eligible ownership/cash."""
+    from .instruments import resolve
+    instruments={}
+    for item in [*plan['holdings'],*plan['buy_candidates']]:
+        symbol=item['symbol']
+        try:instruments[symbol]=resolve(master,symbol)
+        except ValueError:continue
+    ids=list(dict.fromkeys(i.security_id for i in instruments.values()))
+    quotes=normalize_dhan_quotes(reader.quote_snapshot(ids),instruments,trade_timezone=trade_timezone) if ids else {}
+    return dict(**eligible,instruments=instruments,quotes=quotes,fee_reserve=fee_reserve,
+                observed_at=clock(),max_quote_age_seconds=max_quote_age_seconds)
+
+
 def prepare_dhan_current(journal, active_app, accounts, *, master, eligibility,
                          fee_reserve, max_quote_age_seconds, trade_timezone, clock,
                          reader_factory=None):
@@ -454,25 +468,12 @@ def prepare_dhan_current(journal, active_app, accounts, *, master, eligibility,
     The caller supplies a current verified instrument master and fee policy.
     """
     from .dhan import reader_for_account
-    from .instruments import resolve
     factory=reader_factory or reader_for_account
 
     def collect(user,plan):
         reader=factory(journal.store)
         eligible=dict(eligibility(user,plan,reader))
-        instruments={}
-        for item in [*plan['holdings'],*plan['buy_candidates']]:
-            symbol=item['symbol']
-            try:
-                instruments[symbol]=resolve(master,symbol)
-            except ValueError:
-                continue
-        ids=list(dict.fromkeys(i.security_id for i in instruments.values()))
-        quotes={}
-        if ids:
-            raw=reader.quote_snapshot(ids)
-            quotes=normalize_dhan_quotes(raw,instruments,trade_timezone=trade_timezone)
-        return dict(**eligible,instruments=instruments,quotes=quotes,fee_reserve=fee_reserve,
-                    observed_at=clock(),max_quote_age_seconds=max_quote_age_seconds)
+        return collect_dhan_inputs(reader,plan,master=master,eligible=eligible,fee_reserve=fee_reserve,
+                                   max_quote_age_seconds=max_quote_age_seconds,trade_timezone=trade_timezone,clock=clock)
 
     return prepare_current(journal,active_app,accounts,collect_inputs=collect,clock=clock)
