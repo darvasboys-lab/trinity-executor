@@ -191,7 +191,7 @@ class Operations:
 
     def connection(self,now,*,connected,evidence,generation):
         # Store only approved scalar diagnostics, not raw broker replies or secrets.
-        fields=('reason','broker_code','observed_egress','intended_egress','egress_checked_at','egress_warning','funds_identity_verified','broker_ip_registration_verified','route_mode')
+        fields=('reason','broker_code','observed_egress','intended_egress','egress_checked_at','egress_warning','funds_identity_verified','broker_ip_registration_verified','route_mode','expiry_time')
         self._record('connection','connection',dict(connected=connected,settings_generation=generation,
             **{k:evidence[k] for k in fields if k in evidence}), 'RECORDED',now)
 

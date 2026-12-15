@@ -122,7 +122,7 @@ def test_same_client_blank_secrets_preserved_and_duplicate_rejected(env):
     payload={'client_id':'12341536','access_token':SECRET,'pin':'1234','totp_secret':'fixture'}
     assert client.post(PREFIX+'/setup',headers=headers(),json={'credentials':payload}).status_code==200
     store=AccountStore(root,'udit')
-    stored=json.loads(store.load_credentials());stored.update(proxy_username='proxy-user',proxy_password='proxy-secret')
+    stored=json.loads(store.load_credentials());stored.update(proxy_username='proxy-user',proxy_password='proxy-secret',route={'mode':'connect_proxy','client_id':'12341536','expected_ip':'8.8.4.4','proxy':'https://proxy.example.test:443'})
     store.save_credentials(json.dumps(stored).encode())
     result=client.post(PREFIX+'/setup',headers=headers(),json={'credentials':{'client_id':'12341536','access_token':'','pin':'','totp_secret':''}})
     assert result.status_code==200
@@ -134,3 +134,17 @@ def test_same_client_blank_secrets_preserved_and_duplicate_rejected(env):
     assert not AccountStore(root,'aman').has_credentials()
     assert client.post(PREFIX+'/setup',headers=headers(),json={'credentials':{'client_id':'new','access_token':''}}).status_code==422
     assert json.loads(store.load_credentials())==stored
+
+
+def test_encrypted_route_and_distinct_ip(env):
+    from executor.dhan import account_route
+    root,client=env
+    def save(user,cid,ip,mode='direct',**extra):
+        return client.post(PREFIX+'/setup',headers=headers(user),json={'credentials':{'client_id':cid,'access_token':SECRET},'route':{'mode':mode,'expected_ip':ip,**extra}})
+    assert save('udit','101','8.8.4.4').status_code==200
+    assert save('aman','202','8.8.4.4','bind',local_address='10.1.0.2').status_code==409
+    assert save('aman','202','1.1.1.1','bind',local_address='10.1.0.2').status_code==200
+    u=AccountStore(root,'udit')
+    assert account_route(u).expected_ip=='8.8.4.4'
+    assert b'8.8.4.4' not in u.db.read_bytes()
+    assert not (u.db.parent/'route.local.json').exists()

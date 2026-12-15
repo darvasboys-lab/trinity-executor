@@ -11,11 +11,12 @@ import time
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 
 import httpx
 
-from .account_store import _check_file
+from .account_store import AccountStore, _check_file
 from .paths import private_directory
 
 API = 'https://api.dhan.co/v2'
@@ -46,7 +47,7 @@ USERS = ('udit', 'aman')
 
 @dataclass(frozen=True, repr=False)
 class AccountRoute:
-    # This is operator configuration, not a browser field or a credential override.
+    # Route configuration is account-bound; credentials are never included in its URL.
     user: str
     mode: str
     expected_ip: str
@@ -116,22 +117,32 @@ class AccountRoute:
         return result
 
 
+def load_account_route(store, user):
+    """Encrypted route wins; malformed encrypted data never falls back."""
+    directory = store.db.parent.parent / user
+    if not directory.is_dir():
+        raise FileNotFoundError
+    private_directory(directory)
+    peer_db = directory / 'executor.sqlite3'
+    if peer_db.exists() or peer_db.is_symlink():
+        peer = store if user == store.db.parent.name else AccountStore(store.db.parent.parent.parent, user)
+        cfg = json.loads(peer.load_credentials() or b'{}')
+        if 'route' in cfg:
+            return AccountRoute.parse(user, cfg['route'])
+    path = directory / 'route.local.json'
+    _check_file(path)
+    return AccountRoute.parse(user, json.loads(path.read_text(encoding='utf8')))
+
+
 def account_route(store):
-    def load(user):
-        path = store.db.parent.parent / user / 'route.local.json'
-        if not path.parent.is_dir():
-            raise FileNotFoundError
-        private_directory(path.parent)
-        _check_file(path)
-        return AccountRoute.parse(user,json.loads(path.read_text(encoding='utf8')))
     user = store.db.parent.name
     try:
-        route = load(user)
+        route = load_account_route(store, user)
     except (OSError, ValueError, TypeError):
         raise DhanError('account_route_unavailable') from None
     other = 'aman' if user=='udit' else 'udit'
     try:
-        peer = load(other)
+        peer = load_account_route(store, other)
     except (OSError, ValueError, TypeError, DhanError):
         peer = None  # a broken/unprovisioned peer is not this account's failure
     if peer and (peer.expected_ip==route.expected_ip or peer.client_id==route.client_id):
@@ -227,7 +238,7 @@ def request(method, url, *, headers=None, params=None, body=None, transport=None
         if r.status_code == 429:
             raise DhanError('rate_limited',**details)
         if r.status_code in (401, 403):
-            raise DhanError('authentication_or_permission_failed',**details)
+            raise DhanError('authentication_or_permission_failed',evidence={'http_status':r.status_code},**details)
         if r.status_code >= 500:
             raise DhanError('broker_unavailable',**details)
         if r.status_code != 200:
@@ -261,7 +272,8 @@ def conservative_cnc_cash_cap(data):
 
 class DhanReader:
     """Fixed broker endpoints; no order submission/modification/cancellation methods."""
-    def __init__(self, config, transport=None):
+    def __init__(self, config, transport=None, *, store=None):
+        self.store = store
         if isinstance(transport,AccountRoute):
             transport.check_identity(config)
         self.client_id = config['client_id']
@@ -275,8 +287,24 @@ class DhanReader:
         allowed={('GET','/fundlimit'),('GET','/profile'),('GET','/holdings'),('GET','/positions'),('GET','/orders'),('GET','/trades'),('POST','/marketfeed/ltp'),('POST','/marketfeed/quote')}
         if (method,path) not in allowed:
             raise DhanError('read_only_endpoint_required')
-        return request(method, API+path, headers={'access-token':self.token, 'client-id':self.client_id},
-                       body=body, transport=self.transport)
+        def read():
+            return request(method, API+path, headers={'access-token':self.token, 'client-id':self.client_id},
+                           body=body, transport=self.transport)
+        try:
+            return read()
+        except DhanError as exc:
+            if self.store is None or not (exc.evidence.get('http_status')==401 or exc.broker_code=='DH-901'):
+                raise
+            self._verified=False
+            token=recover_read_token(self.store,self.client_id,self.token,self.transport)
+            if not token:raise
+            self.token=token
+            if path not in ('/profile','/fundlimit'):
+                profile=request('GET',API+'/profile',headers={'access-token':self.token,'client-id':self.client_id},transport=self.transport)
+                if not isinstance(profile,dict) or str(profile.get('dhanClientId',''))!=self.client_id:
+                    raise DhanError('account_identity_mismatch')
+                self._verified=True
+            return read()  # one retry, never recurse or retry mutations
 
     def funds(self):
         self._verified = False
@@ -573,7 +601,7 @@ def token_expiry(config):
     return None
 
 
-def obtain_token(config, transport=None, *, now=None):
+def obtain_token(config, transport=None, *, now=None, adjacent_retry=True):
     """One adjacent-window retry on explicit Invalid TOTP; never retry ambiguous auth."""
     if isinstance(transport,AccountRoute):
         transport.check_identity(config)
@@ -586,7 +614,7 @@ def obtain_token(config, transport=None, *, now=None):
         try:
             data=issue(current)
         except DhanError as exc:
-            if exc.code not in ('broker_request_rejected','authentication_or_permission_failed') or not re.fullmatch(r'invalid totp[.!]?',(exc.broker_message or '').strip(),re.I):
+            if not adjacent_retry or exc.code not in ('broker_request_rejected','authentication_or_permission_failed') or not re.fullmatch(r'invalid totp[.!]?',(exc.broker_message or '').strip(),re.I):
                 raise
             data=issue(current+(-30 if current%30<15 else 30))
     elif config.get('access_token'):
@@ -604,6 +632,54 @@ def obtain_token(config, transport=None, *, now=None):
     else:
         result.pop('expiry_time',None)
     return result
+
+
+def recover_read_token(store, client_id, rejected_token, transport):
+    """One on-demand TOTP attempt, durably throttled per rejected-token digest."""
+    with store.credential_lock():
+        current=credentials(store)
+        if current['client_id']!=client_id or not (current.get('pin') and current.get('totp_secret')):
+            return None
+        if isinstance(transport,AccountRoute) and routed(store,current,None)!=transport:
+            return None  # setup changed during the read
+        token=current.get('access_token')
+        if token!=rejected_token:
+            return token  # another worker already renewed
+        digest=hashlib.sha256(rejected_token.encode()).hexdigest()
+        now=time.time()
+        with store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('CREATE TABLE IF NOT EXISTS token_recovery (digest TEXT PRIMARY KEY, attempted REAL NOT NULL)')
+            row=db.execute('SELECT attempted FROM token_recovery WHERE digest=?',(digest,)).fetchone()
+            if row and now-row[0]<120:return None
+            db.execute('INSERT OR REPLACE INTO token_recovery VALUES (?,?)',(digest,now))
+            db.execute('DELETE FROM token_recovery WHERE attempted<?',(now-86400,))
+        route=routed(store,current,transport)
+        if isinstance(route,AccountRoute):route.observation()
+        new=obtain_token(current,route,adjacent_retry=False)
+        store.save_credentials(json.dumps(new).encode())
+        return new['access_token']
+
+
+def profile_expiry(reader, config):
+    """JWT first; otherwise only an identity-matched, parseable profile value."""
+    jwt=token_expiry({'access_token':config.get('access_token')})
+    if jwt:return jwt
+    try:
+        data=reader._read('GET','/profile')
+        if not isinstance(data,dict) or str(data.get('dhanClientId',''))!=reader.client_id:
+            raise DhanError('account_identity_mismatch')
+        raw=data.get('tokenValidity')
+        value=token_expiry({'access_token':reader.token,'expiry_time':raw})
+        if value:return value
+        # Dhan profile returns DD/MM/YYYY HH:MM in Indian market time.
+        try:
+            return datetime.strptime(raw,'%d/%m/%Y %H:%M').replace(tzinfo=ZoneInfo('Asia/Kolkata')).astimezone(timezone.utc).isoformat()
+        except (ValueError,TypeError):
+            return token_expiry(config) if config.get('access_token')==reader.token else None
+    except DhanError as exc:
+        if exc.code=='account_identity_mismatch':raise
+        return token_expiry(config) if config.get('access_token')==reader.token else None
 
 
 def refresh_token(store, transport=None, *, observe=True):
@@ -625,9 +701,14 @@ def refresh_token(store, transport=None, *, observe=True):
                     evidence['egress_warning']=exc.code
                     if exc.code!='egress_observation_failed':
                         raise
-            evidence['funds']=DhanReader(new,route).funds()
+            reader=DhanReader(new,route)
+            evidence['funds']=reader.funds()
             evidence['funds_identity_verified'] = True
-            return {'connected':True,'expiry_time':token_expiry(new),**evidence}
+            expiry=profile_expiry(reader,new)
+            if expiry:
+                new['expiry_time']=expiry
+                store.save_credentials(json.dumps(new).encode())
+            return {'connected':True,'expiry_time':expiry,**evidence}
         except DhanError as exc:
             exc.evidence.update(evidence)
             raise
@@ -635,7 +716,7 @@ def refresh_token(store, transport=None, *, observe=True):
 
 def reader_for_account(store, transport=None):
     config = credentials(store)
-    return DhanReader(config,routed(store,config,transport))
+    return DhanReader(config,routed(store,config,transport),store=store)
 
 
 def test_connection(store,transport=None):
@@ -646,12 +727,20 @@ def test_connection(store,transport=None):
         if not config.get('access_token'):
             refresh_token(store,route,observe=False)
             config = credentials(store)
-        reader = DhanReader(config,route)
+        reader = DhanReader(config,route,store=store)
         funds = reader.funds()
         evidence['funds_identity_verified'] = True
         holdings = reader.holdings()
+        config=credentials(store)
+        expiry=profile_expiry(reader,config)
+        if expiry:
+            with store.credential_lock():
+                latest=credentials(store)
+                if latest.get('access_token')==reader.token and latest['client_id']==reader.client_id:
+                    latest['expiry_time']=expiry
+                    store.save_credentials(json.dumps(latest).encode())
         return {'connected':True,'checked_at':datetime.now(timezone.utc).isoformat(),'funds':funds,
-                'holding_count':len(holdings),'expiry_time':token_expiry(config),**evidence}
+                'holding_count':len(holdings),'expiry_time':expiry,**evidence}
     except DhanError as exc:
         if exc.code=='account_identity_mismatch':
             evidence['funds_identity_verified']=False

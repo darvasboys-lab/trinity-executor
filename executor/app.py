@@ -16,7 +16,7 @@ from .account_store import AccountStore
 from .paths import initialize
 from cryptography.fernet import InvalidToken
 from .auth import SessionAuth
-from .dhan import DhanError, test_connection, token_expiry
+from .dhan import AccountRoute, DhanError, load_account_route, test_connection, token_expiry
 from .tickets import TicketJournal, TicketConflict
 from .jobs import Operations, pairing, TelegramSender
 
@@ -31,6 +31,8 @@ class Credentials(BaseModel):
     api_secret: SecretStr | None = None
     pin: SecretStr | None = None
     totp_secret: SecretStr | None = None
+    proxy_username: SecretStr | None = None
+    proxy_password: SecretStr | None = None
 
     @model_validator(mode='after')
     def validate_credentials(self):
@@ -45,12 +47,21 @@ class Credentials(BaseModel):
         return {k: v.get_secret_value() for k in type(self).model_fields if (v := getattr(self, k)) is not None and v.get_secret_value().strip()}
 
 
+class RouteSettings(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    mode: Literal['direct','bind','connect_proxy']
+    expected_ip: str = Field(min_length=1, max_length=45)
+    local_address: str | None = Field(default=None, max_length=45)
+    proxy_url: str | None = Field(default=None, max_length=2048)
+
+
 class Setup(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     mode: Literal['Manual Approval', 'Automatic', 'Paused'] | None = None
     capital_paise: int | None = Field(default=None, ge=0, le=2**53-1)
     product: Literal['CNC'] = 'CNC'
     credentials: Credentials | None = None
+    route: RouteSettings | None = None
 
 
 class Pause(BaseModel):
@@ -107,7 +118,13 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
                     'expiry_time': token_expiry(saved)}
             except (OSError, ValueError, TypeError, KeyError, InvalidToken):
                 pass  # never disclose private storage errors or secrets
-        return {'user':user,**store.settings(),'product':'CNC','credentials_saved':store.has_credentials(), 'credential_status': credential_status,
+        route_status = None
+        try:
+            route = load_account_route(store,user)
+            route_status = {'mode':route.mode,'expected_ip':route.expected_ip,'local_address':route.local_address,'proxy_url':route.proxy}
+        except (OSError, ValueError, TypeError, DhanError, InvalidToken):
+            pass
+        return {'user':user,**store.settings(),'route':route_status,'product':'CNC','credentials_saved':store.has_credentials(), 'credential_status': credential_status,
                 'broker_connected':observation['connected'] if observation else None,
                 'operations':ops,'live_enabled':False,'dry_run':dry_run}
 
@@ -138,15 +155,32 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
             with store.setup_lock(), store.credential_lock():
                 before=store.settings()
                 payload=None
-                if body.credentials:
-                    submitted=body.credentials.payload()
+                if body.credentials or body.route:
                     previous=json.loads(store.load_credentials() or b'{}')
+                    submitted=body.credentials.payload() if body.credentials else {'client_id':previous.get('client_id')}
+                    if not submitted.get('client_id'):
+                        raise HTTPException(422, 'Save Dhan credentials first')
                     same_client=previous.get('client_id')==submitted['client_id']
                     payload={**previous, **submitted} if same_client else submitted
                     if same_client and 'access_token' in submitted and submitted['access_token'] != previous.get('access_token'):
                         payload.pop('expiry_time', None)  # old token metadata is not transferable
                     if not (payload.get('access_token') or (payload.get('pin') and payload.get('totp_secret'))):
                         raise HTTPException(422, 'Provide token or PIN and TOTP secret')
+                    route=None
+                    if body.route:
+                        route_data={'client_id':payload['client_id'],'mode':body.route.mode,'expected_ip':body.route.expected_ip,'local_address':body.route.local_address or None,'proxy':body.route.proxy_url or None}
+                        route=AccountRoute.parse(user,route_data)
+                        payload['route']=route_data
+                    elif 'route' in payload:
+                        route=AccountRoute.parse(user,payload['route'])
+                    else:
+                        try:route=load_account_route(store,user)
+                        except (FileNotFoundError, DhanError):pass
+                    if route:
+                        route.check_identity(payload)
+                    proxy_values=(payload.get('proxy_username'),payload.get('proxy_password'))
+                    if any(proxy_values) and (not route or not route.proxy or not all(isinstance(v,str) and v and not any(ord(c)<32 for c in v) for v in proxy_values)):
+                        raise HTTPException(422, 'Proxy username and password require a configured proxy; provide both')
                     if user in ('udit','aman'):
                         other='aman' if user=='udit' else 'udit'
                         peer_db=store.db.parent.parent / other / 'executor.sqlite3'
@@ -155,10 +189,16 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
                             peer_config=json.loads(peer.load_credentials() or b'{}')
                             if peer_config.get('client_id')==payload['client_id']:
                                 raise HTTPException(409, 'Client ID must be distinct for each account')
+                        try:peer_route=load_account_route(store,other)
+                        except FileNotFoundError:peer_route=None
+                        if peer_route and (peer_route.client_id==payload['client_id'] or (route and peer_route.expected_ip==route.expected_ip)):
+                            raise HTTPException(409, 'Client ID and expected IP must be distinct')
                 store.configure(mode=body.mode, capital_paise=body.capital_paise,
                                 credentials=json.dumps(payload).encode() if payload else None)
                 if payload:
                     Operations(store).connection(clock(),connected=None,evidence={'reason':'Credentials updated; verify connection'},generation=TicketJournal(store).context()['settings_generation'])
+        except DhanError:
+            raise HTTPException(422, 'Invalid or conflicting account route') from None
         except (OSError, ValueError, sqlite3.Error, InvalidToken):
             raise HTTPException(503, 'Unable to save private settings') from None
         settings_notice(store,before)

@@ -43,6 +43,8 @@ def fake_routes(monkeypatch,broken=None,wrong_ip=None,wrong_identity=None):
                 assert req.headers['dhanClientId']==route.client_id
                 return httpx.Response(200,json={'accessToken':route.user+'-renewed-token','dhanClientId':route.client_id})
             assert req.headers['client-id']==route.client_id
+            if req.url.path.endswith('/profile'):
+                return httpx.Response(200,json={'dhanClientId':route.client_id,'tokenValidity':'2026-12-16T17:00:00+05:30'})
             if req.url.path.endswith('/fundlimit'):
                 return httpx.Response(200,json={'dhanClientId':'999' if route.user==wrong_identity else route.client_id,'availableBalance':1000})
             if req.url.path.endswith('/ltp'):
@@ -73,7 +75,7 @@ def test_t07_concurrent_separate_reads_renewal_and_egress(accounts,monkeypatch):
         assert json.loads(store.load_credentials())['access_token']==user+'-renewed-token'
         assert sum(c[0]==user and c[3]=='api.ipify.org' for c in calls)==2
         assert sum(c[0]==user and c[2].endswith('/RenewToken') for c in calls)==1
-    assert all(c[2] in ('/','/v2/fundlimit','/v2/holdings','/v2/positions','/v2/marketfeed/ltp','/v2/RenewToken') for c in calls)
+    assert all(c[2] in ('/','/v2/fundlimit','/v2/holdings','/v2/positions','/v2/marketfeed/ltp','/v2/RenewToken','/v2/profile') for c in calls)
 
 
 @pytest.mark.parametrize('problem',['missing','proxy_outage','wrong_egress','wrong_identity','switched_credentials'])

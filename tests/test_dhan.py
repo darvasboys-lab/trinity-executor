@@ -161,3 +161,41 @@ def test_token_expiry_display_only():
     assert token_expiry({'access_token':'opaque','expiry_time':'2026-12-16T17:00:00+05:30'})=='2026-12-16T11:30:00+00:00'
     assert token_expiry({'access_token':'opaque','expiry_time':'example'}) is None
     assert token_expiry({'access_token':'a.!.b'}) is None
+
+
+def test_on_demand_recovery_once_and_profile_expiry(tmp_path):
+    from executor.dhan import reader_for_account
+    root=tmp_path/'executor';initialize(root,('udit',))
+    store=AccountStore(root,'udit')
+    store.save_credentials(json.dumps(dict(CONFIG,pin='1234',totp_secret='GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ')).encode())
+    calls=[]
+    def broker(req):
+        calls.append(req.url.path)
+        if req.url.host=='auth.dhan.co':
+            return httpx.Response(200,json={'dhanClientId':'101','accessToken':'new-token'})
+        if req.headers['access-token']=='fake-token':
+            return httpx.Response(401,json={'errorCode':'DH-901'})
+        if req.url.path.endswith('/profile'):
+            return httpx.Response(200,json={'dhanClientId':'101','tokenValidity':'16/12/2026 17:00'})
+        if req.url.path.endswith('/holdings'):return httpx.Response(200,json=[])
+        return httpx.Response(200,json={'dhanClientId':'101','availableBalance':1})
+    evidence=check_connection(store,httpx.MockTransport(broker))
+    assert evidence['expiry_time']=='2026-12-16T11:30:00+00:00'
+    assert calls.count('/app/generateAccessToken')==1
+    assert json.loads(store.load_credentials())['expiry_time']==evidence['expiry_time']
+
+
+def test_failed_recovery_digest_cooldown(tmp_path):
+    from executor.dhan import reader_for_account
+    root=tmp_path/'executor';initialize(root,('udit',))
+    store=AccountStore(root,'udit')
+    store.save_credentials(json.dumps(dict(CONFIG,pin='1234',totp_secret='GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ')).encode())
+    attempts=[]
+    def broker(req):
+        if req.url.host=='auth.dhan.co':
+            attempts.append(1)
+            return httpx.Response(400,json={'errorCode':'DH-901','errorMessage':'Invalid TOTP'})
+        return httpx.Response(401,json={'errorCode':'DH-901'})
+    for _ in range(2):
+        with pytest.raises(DhanError):reader_for_account(store,httpx.MockTransport(broker)).funds()
+    assert len(attempts)==1
