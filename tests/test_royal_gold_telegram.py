@@ -150,7 +150,7 @@ def test_critical_reapproval_and_cutoff_text_only(ops):
     new=dict(old,limit_price='103',quantity=9,version='new')
     kw=dict(resolve=lambda u:'101',send=send,dry_run=True)
     assert ops.reapproval_message(old,new,NOW,**kw)
-    ops.incomplete_sell(dict(user='udit',symbol='ABC',order_ref='order1',filled=6,remaining=4,
+    assert ops.incomplete_sell(dict(user='udit',symbol='ABC',order_ref='order1',filled=6,remaining=4,
                              timestamp=NOW.isoformat(),status='PARTIAL',cancel_state='NOT_REQUESTED'),NOW,**kw)
     assert [c[0] for c in send.calls]==['text','text']
     assert 'Order Ref: order1' in send.calls[1][2]
@@ -168,3 +168,13 @@ def test_royal_gold_polish_preserves_canvas_and_values():
     png=jobs.render_royal_gold(card)
     assert_png(('photo','101',png,caption),True)
     assert png==jobs.render_royal_gold(card)
+
+
+def test_cutoff_confirmed_delivery_returns_true_and_deduplicates(ops):
+    send=Capture()
+    event=dict(user='udit',symbol='ABC',order_ref='cutoff1',filled=6,remaining=4,
+               timestamp=NOW.isoformat(),status='PARTIAL',cancel_state='NOT_REQUESTED')
+    kw=dict(resolve=lambda u:'101',send=send,dry_run=True)
+    assert ops.incomplete_sell(event,NOW,**kw) is True
+    assert ops.incomplete_sell(event,NOW,**kw) is True
+    assert [c[0] for c in send.calls]==['text']

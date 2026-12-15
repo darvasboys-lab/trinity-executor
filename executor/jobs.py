@@ -718,6 +718,7 @@ class Operations:
             text+=f"\nLatest confirmed: filled {event['latest_filled']} · {escape(event['latest_status'])} · cancellation {escape(event['latest_cancel_state'])}"
         key=('dry:' if dry_run else '')+'sell:'+sha256(str(event['order_ref']).encode()).hexdigest()
         if not self.deliver(key,text,now,resolve=resolve,send=send,refresh_failed=True,html=True):raise DeliveryUnknown('Private alert not confirmed')
+        return True  # confirmed delivery; caller records alert_sent
 
     def closing_message(self,plan,now,*,resolve,send,dry_run=False):
         if plan['user']!=self.user or plan['trade_date']!=stamp(now)[:10]:raise ValueError('Foreign or stale report')
