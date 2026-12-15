@@ -68,3 +68,12 @@ def test_permissions_and_symlinks(stores):
     one.key.symlink_to(two.key)
     with pytest.raises(PermissionError):
         AccountStore(root, "account-one")
+
+
+def test_missing_key_is_not_replaced(stores):
+    root, one, _ = stores
+    one.save_credentials(b"test-secret")
+    one.key.unlink()
+    with pytest.raises(FileNotFoundError):
+        AccountStore(root, "account-one")
+    assert not one.key.exists()
