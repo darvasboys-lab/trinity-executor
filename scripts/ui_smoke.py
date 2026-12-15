@@ -38,6 +38,16 @@ def main():
         page.get_by_role('button',name='Tickets',exact=True).click();page.get_by_role('button',name='Approve',exact=True).click();page.get_by_text('Saved. No order submitted.').wait_for();page.wait_for_timeout(150)
         assert ('POST','/api/trinity-executor/approve',{'version':'a'*64}) in calls
         context['dry']=True;page.get_by_role('button',name='Refresh',exact=True).click();page.wait_for_timeout(150);assert page.get_by_role('button',name='Approve',exact=True).count()==0
+        page.get_by_role('button',name='Setup',exact=True).click()
+        for width in (320,390,430,1366):
+            page.set_viewport_size({'width':width,'height':844})
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            for selector in ('.action-row','.environment-options'):
+                for row in page.locator(selector).all():
+                    a,b=row.locator('button').all()
+                    x,y=a.bounding_box(),b.bounding_box()
+                    assert abs(x['y']-y['y'])<0.5 and abs(x['height']-y['height'])<0.5, (width,selector,x,y)
+                    assert abs(x['width']-y['width'])<1, (width,selector,x,y)
         page.set_viewport_size({'width':1366,'height':768});assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         page.get_by_role('button',name='Setup',exact=True).click();page.get_by_role('button',name='Pause',exact=True).click();page.get_by_text('UDIT · Paused · CNC').wait_for()
         assert not any(path.endswith('/test-dhan') for _,path,_ in calls)

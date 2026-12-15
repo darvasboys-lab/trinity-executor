@@ -11,7 +11,7 @@ const html=fs.readFileSync(path.join(root,'index.html'),'utf8'),css=fs.readFileS
 const ids=[...html.matchAll(/id="([^"]+)"/g)].map(m=>m[1]);assert.equal(new Set(ids).size,ids.length);
 assert.match(html,/<title>Trinity Momentum Executor<\/title>/);assert.doesNotMatch(html,/Three Gems|NIFTY 50|MIDSMALL|<script[^>]*>[^<]+<\/script>|\sstyle="/i);
 assert.match(html,/<nav class="tm-global"[^>]*>/);assert.match(html,/href="\/executor\/" aria-current="page"/);
-assert.match(css,/\.tm-global\{position:fixed/);assert.ok(html.indexOf('class="tm-global"')>html.indexOf('</main>'));
+assert.match(css,/\.tm-global\{position:fixed/);assert.doesNotMatch(css,/#pause,#test,#fetchHoldings,#openSetup\{[^}]*margin/);assert.match(css,/\.action-row button,\.environment-options button,\.confirm-actions button\{[^}]*height:44px;min-height:44px;margin:0/);assert.match(html,/executor\.css\?v=20261215c/);assert.match(html,/executor\.js\?v=20261215c/);assert.ok(html.indexOf('class="tm-global"')>html.indexOf('</main>'));
 const nodes=Object.fromEntries(ids.map(id=>[id,new El()]));
 const tabs=['overview','tickets','holdings','history','setup'].map(tab=>Object.assign(new El(),{dataset:{tab}}));
 let state={user:'udit',mode:'Manual Approval',dry:false,live:false,connected:true,foreign:false,startingRows:[]};const calls=[];
