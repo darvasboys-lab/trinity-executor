@@ -27,3 +27,23 @@ No live order submission before Phase 10. Test fixtures are development-only. Pr
 - Re-evaluate unresolved BUYs using latest verified EOD rankings.
 - Manual Approval default; Automatic and Paused are the other user-facing choices.
 - No production simulation or model portfolio dependency.
+
+## Phase 00 constraints and offline regression scope
+
+Keep the original 12 modules and four essential checks. Phase 09 verification uses
+DRY_RUN with zero broker orders, including modifications and cancellations.
+Phase 10 starts in APPROVE (Manual Approval) after explicit release approval.
+Never promote a verification ticket to a live order.
+
+Use AuditBot_to_Trinity_Execution_Handover.md as offline pytest scenarios only.
+Use mock transport and a fake clock where relevant. For persistent cases reopen
+the same temporary SQLite journal. No second journal, OCO lot stitching, rollover
+engine or read governor. No production dependency on the handover.
+
+- Phase 03 and later integration: A01–A04, A07–A08, C05, T07.
+- Phases 04–07: T01–T06, B01–B03, C01–C03, C06.
+- Phases 08–09: D01–D09 and complete the cross-phase scenarios.
+
+Use aggregate CNC quantities for C01–C03. Verify that selling 28 of 30 leaves
+two unrelated shares intact across restart. Check request counts for A04.
+These are coverage targets, not claims of passing end-to-end tests.
