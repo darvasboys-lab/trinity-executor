@@ -10,7 +10,7 @@ BASE='http://127.0.0.1:18775'
 def main():
     calls=[];context={'user':'udit','mode':'Manual Approval','dry':False,'foreign':False}
     def route(r):
-        req=r.request;path=req.url.removeprefix(BASE);user=context['user'];calls.append((req.method,path,req.post_data_json if req.method=='POST' else None))
+        req=r.request;path=req.url.removeprefix(BASE).split('?',1)[0];user=context['user'];calls.append((req.method,path,req.post_data_json if req.method=='POST' else None))
         if path=='/executor/':return r.fulfill(path=str(WEB/'index.html'),content_type='text/html')
         if path in ('/executor/executor.js','/executor/executor.css'):
             return r.fulfill(path=str(WEB/path.rsplit('/',1)[-1]),content_type='application/javascript' if path.endswith('.js') else 'text/css')
