@@ -78,7 +78,7 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
                     eligible_strategy_cash_paise, eligible_broker_cash_paise,
                     reserved_buy_paise, open_buys, open_sells, verified_sellable, fee_reserve,
                     product='CNC', mtf_margin_bps=None, mtf_cash_cap_paise=None,
-                    mtf_sellable=None, mtf_fee_reserve=None):
+                    mtf_sellable=None, mtf_fee_reserve=None, indicative_quotes=None):
     """Consume a trusted Phase 04 plan and separately verified per-account inputs.
 
     Cash inputs are eligible CNC cash BEFORE the supplied open-order reservations;
@@ -108,7 +108,8 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
                 raise ValueError('Instrument mismatch')
             prices[s]=verified_price(inst,quotes.get(s),now,max_quote_age_seconds)
         except (KeyError,ValueError,TypeError,InvalidOperation):
-            reasons[s]='Verified executable quote/instrument unavailable'
+            q=(indicative_quotes or {}).get(s)
+            reasons[s]=(f"Indicative only: ₹{q['price']} · {q['source']} · {q['quoteAt']}; not executable" if q else 'Verified executable quote/instrument unavailable')
     equity=cash+sum(amount(h['quantity'])*paise(prices[h['symbol']]) for h in held) if all(h['symbol'] in prices for h in held) else None
     available=None
     if eligible_strategy_cash_paise is not None and eligible_broker_cash_paise is not None:
@@ -193,6 +194,8 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
             symbols.add(s);sectors.add(sector)
     else:
         reasons['account']='Paused; no new tickets'
+    if not plan['funded'] and not held and mode!='Paused':
+        reasons['account']='Awaiting capital — no real portfolio funding; no orders'
     return dict(user=user,trade_date=plan['trade_date'],equity_paise=equity,
                 eligible_buy_cash_paise=initial_available,remaining_buy_cash_paise=available,
                 tickets=tickets,reasons=reasons,preview_only=True)
@@ -493,4 +496,75 @@ def prepare_dhan_current(journal, active_app, accounts, *, master, eligibility,
         return collect_dhan_inputs(reader,plan,master=master,eligible=eligible,fee_reserve=fee_reserve,
                                    max_quote_age_seconds=max_quote_age_seconds,trade_timezone=trade_timezone,clock=clock)
 
+    return prepare_current(journal,active_app,accounts,collect_inputs=collect,clock=clock)
+
+
+def fetch_trinity_indicative_quotes(symbols, *, clock, transport=None):
+    """Consume the existing local Trinity quote service, never Dhan market data.
+
+    Yahoo/Google quotes remain indicative; never convert them to executable Quote
+    objects, fabricate exchange trade time, or pass them to the order adapter.
+    The loopback endpoint accepts at most four symbols per request.
+    """
+    import re
+    import httpx
+    symbols=list(dict.fromkeys(symbols))
+    if any(not isinstance(s,str) or not re.fullmatch(r'[A-Z0-9][A-Z0-9&._-]{0,39}',s) for s in symbols):
+        raise ValueError('Invalid Trinity quote symbol')
+    out={}
+    with httpx.Client(timeout=15,trust_env=False,follow_redirects=False,transport=transport) as client:
+        for i in range(0,len(symbols),4):
+            batch=symbols[i:i+4]
+            try:
+                response=client.get('http://127.0.0.1:8765/api/free-quotes',params={'symbols':','.join(batch)})
+                response.raise_for_status()
+                body=response.json()
+                if not isinstance(body,dict) or type(body.get('marketOpen')) is not bool or not isinstance(body.get('quotes'),dict):
+                    continue
+                now=clock()
+                if not aware(now):raise ValueError('Explicit clock required')
+                for s in batch:
+                    q=body['quotes'].get(s)
+                    if not isinstance(q,dict) or q.get('source') not in ('Yahoo Finance','Google Finance'):continue
+                    try:
+                        price=Decimal(str(q['price']))
+                        quoted=datetime.fromisoformat(q['quoteAt'])
+                        received=datetime.fromisoformat(q['receivedAt'])
+                        if not price.is_finite() or price<=0 or not aware(quoted) or not aware(received):continue
+                        age=(now-quoted).total_seconds()
+                        if received>now or quoted>received+timedelta(seconds=5):continue
+                        if body['marketOpen']:
+                            if quoted.astimezone(IST).date()!=now.astimezone(IST).date() or not -5<=age<=180:continue
+                        elif not -5<=age<=7*86400:continue
+                        out[s]={'price':format(price,'f'),'source':q['source'],'quoteAt':quoted.isoformat(),'receivedAt':received.isoformat(),'indicative':True}
+                    except (KeyError,TypeError,ValueError,InvalidOperation):
+                        continue
+            except (httpx.HTTPError,ValueError,TypeError):
+                continue
+    return out
+
+
+def prepare_trinity_current(journal, active_app, accounts, *, master, eligibility,
+                            fee_reserve, clock, reader_factory=None, quote_fetch=None):
+    """Production preview uses only existing Trinity indicative quotes.
+    
+    Broker reader is used solely for identity, cash, and ownership evidence.
+    Until an executable-price contract is reviewed, no order ticket can be
+    priced using this source. An unfunded empty portfolio is normal.
+    """
+    from .dhan import reader_for_account
+    from .instruments import resolve
+    factory=reader_factory or reader_for_account
+    fetch=quote_fetch or fetch_trinity_indicative_quotes
+    def collect(user,plan):
+        reader=factory(journal.store)
+        eligible=dict(eligibility(user,plan,reader))
+        instruments={}
+        for item in [*plan['holdings'],*plan['buy_candidates']]:
+            symbol=item['symbol']
+            try:instruments[symbol]=resolve(master,symbol)
+            except ValueError:continue
+        indicative=fetch(list(instruments),clock=clock) if instruments else {}
+        return dict(**eligible,instruments=instruments,quotes={},indicative_quotes=indicative,
+                    fee_reserve=fee_reserve,observed_at=clock(),max_quote_age_seconds=5)
     return prepare_current(journal,active_app,accounts,collect_inputs=collect,clock=clock)
