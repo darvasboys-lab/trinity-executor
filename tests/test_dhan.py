@@ -97,3 +97,49 @@ def test_invalid_download_preserves_master(tmp_path):
     with pytest.raises(ValueError):
         refresh_master(path,httpx.MockTransport(lambda r:httpx.Response(200,text='not a csv')))
     assert path.read_text()=='prior'
+
+
+@pytest.mark.parametrize('bad', [
+    {'dhanClientId':'202','availableBalance':1},
+    {'dhanClientId':'101','availableBalance':'NaN'},
+    {'dhanClientId':'101','availableBalance':1,'collateralAmount':'invalid'},
+])
+def test_a02_failed_recheck_invalidates_previous_identity(bad):
+    calls = []
+    def broker(req):
+        calls.append(req.url.path)
+        assert req.url.path.endswith('/fundlimit')
+        return httpx.Response(200, json=bad if len(calls)>1 else
+                              {'dhanClientId':'101','availableBalance':0})
+    reader = DhanReader(CONFIG, httpx.MockTransport(broker))
+    assert reader.funds()['available_trading_balance'] == '0'
+    with pytest.raises(DhanError):
+        reader.funds()
+    with pytest.raises(DhanError):
+        reader.holdings()
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize('method', ['positions','holdings'])
+def test_t07_foreign_row_rejected_even_after_valid_funds(method):
+    def broker(req):
+        if req.url.path.endswith('/fundlimit'):
+            return httpx.Response(200,json={'dhanClientId':'101','availableBalance':1})
+        return httpx.Response(200,json=[{'dhanClientId':'101'},{'dhanClientId':'202'}])
+    reader = DhanReader(CONFIG,httpx.MockTransport(broker))
+    with pytest.raises(DhanError,match='account_identity_mismatch'):
+        getattr(reader,method)()
+
+
+@pytest.mark.parametrize('payload', [None, {}, [None], []])
+def test_c05_empty_is_distinct_from_unreadable(payload):
+    def broker(req):
+        if req.url.path.endswith('/fundlimit'):
+            return httpx.Response(200,json={'dhanClientId':'101','availableBalance':1})
+        return httpx.Response(200,json=payload)
+    reader = DhanReader(CONFIG,httpx.MockTransport(broker))
+    if payload == []:
+        assert reader.holdings() == []
+    else:
+        with pytest.raises(DhanError):
+            reader.holdings()
