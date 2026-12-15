@@ -59,6 +59,11 @@ class AccountRoute:
         try:
             if user not in USERS or not isinstance(data, dict):
                 raise ValueError
+            data=dict(data)
+            for alias,canonical in (('source_ip','local_address'),('egress_proxy_url','proxy')):
+                if alias in data:
+                    if canonical in data:raise ValueError
+                    data[canonical]=data.pop(alias)
             if set(data) - {'mode','expected_ip','client_id','local_address','proxy'}:
                 raise ValueError
             mode, client_id = data['mode'], data['client_id']
@@ -250,6 +255,9 @@ class DhanReader:
         data = self._read('GET','/fundlimit')
         if not isinstance(data,dict) or str(data.get('dhanClientId','')) != self.client_id:
             raise DhanError('account_identity_mismatch')
+        # Identity evidence is independent of cash parsing. A malformed balance
+        # must not masquerade as zero cash or prevent an independently verified SELL.
+        self._verified = True
         available = number(data.get('availabelBalance',data.get('availableBalance')))
         # Broker trading balance may include collateral. Never label it as
         # actual Trinity equity or assume that it is fully funded CNC cash.
@@ -262,7 +270,9 @@ class DhanReader:
 
     def holdings(self):
         if not self._verified:
-            self.funds()
+            try:self.funds()
+            except DhanError:
+                if not self._verified:raise
         rows = self._read('GET','/holdings')
         if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):
             raise DhanError('unexpected_broker_response')
@@ -275,7 +285,9 @@ class DhanReader:
 
     def positions(self):
         if not self._verified:
-            self.funds()
+            try:self.funds()
+            except DhanError:
+                if not self._verified:raise
         rows = self._read('GET','/positions')
         if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):
             raise DhanError('unexpected_broker_response')
@@ -289,7 +301,9 @@ class DhanReader:
         if not ids or len(ids)>1000 or any(type(i) is not int or i<=0 for i in ids):
             raise DhanError('invalid_security_ids')
         if not self._verified:
-            self.funds()
+            try:self.funds()
+            except DhanError:
+                if not self._verified:raise
         ids = list(dict.fromkeys(ids))
         response = self._read('POST','/marketfeed/ltp',{'NSE_EQ':ids})
         try:

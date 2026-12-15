@@ -69,3 +69,8 @@ NSE Closing Auction Session 2.0 rules effective 7 December 2026 require current 
 ### Independent Phase 01–09 re-audit
 
 At `ba56cd9`, a fresh local run passed 218/218, but seven additional isolated fault-injection probes reproduced defects R01–R07. See [PHASE_01_09_AUDIT.md](PHASE_01_09_AUDIT.md) for exact source locations, observations and required corrections. T01/T03/T04/T07, D03/D05 and the related execution/ownership cases remain partial; no release acceptance status is upgraded. Correct the defects and add regression tests before scheduled staging acceptance. Phase 10 remains locked. Documentation-only audit checkpoint; no runtime changes.
+
+
+### Corrections A–D following independent audit
+
+See [PHASE_01_09_CORRECTIONS.md](PHASE_01_09_CORRECTIONS.md). This corrective commit closes R01–R07 at the offline targeted-regression level, implements the approved 5-second **fetch receipt** freshness and 2% manual approval envelope, fixes broker status observation and route aliases, and adds reviewed recorded-input replay. Full suite **232 passed** on Python 3.13.5, zero failures/skips; original JS, five parity cases, UI fixture, HTTP smoke and compileall pass. All 30 scenarios remain partial until VM evidence and actual scheduled zero-order rehearsals are accepted. Phase 10 locked. No production changes.

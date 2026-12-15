@@ -177,21 +177,34 @@ class Operations:
                      connected=connected,funds=funds,holdings=positions,history=snapshot['transactions'],reason=reason,
                      personal_holdings=[{'symbol':s,'quantity':q} for s,q in sorted(personal.items()) if q>0] if personal_quantities is not None else None)
 
+    def connection(self,now,*,connected,evidence,generation):
+        # Store only approved scalar diagnostics, not raw broker replies or secrets.
+        fields=('reason','broker_code','observed_egress','intended_egress','egress_checked_at','funds_identity_verified','broker_ip_registration_verified')
+        self._record('connection','connection',dict(connected=connected,settings_generation=generation,
+            **{k:evidence[k] for k in fields if k in evidence}), 'RECORDED',now)
+
     def view(self,now,paired=None):
         at=stamp(now)
         with self.store._connection() as db:
             rows=db.execute('SELECT key,kind,body,state,updated,attempts FROM job_runs WHERE user=?',(self.user,)).fetchall()
+            generation=db.execute('SELECT settings_generation FROM preferences WHERE id=1').fetchone()[0]
         data={'runner':{'state':'NOT_OBSERVED'},'observation':None,'telegram':{'paired':paired,'deliveries':[]}}
         for key,kind,body,state,updated,attempts in rows:
             if kind=='heartbeat':
                 x=json.loads(body);data['runner']={**x,'observed_at':updated,'state':'STALE' if at>x['next_due'] else state}
             elif kind=='observation':data['observation']={**json.loads(body),'observed_at':updated}
+            elif kind=='connection':data['connection']={**json.loads(body),'observed_at':updated}
             elif kind=='delivery':data['telegram']['deliveries'].append(dict(key=key,state='UNKNOWN' if state=='SENDING' else state,updated=updated,attempts=attempts))
+        check=data.get('connection')
+        obs=data['observation'] or {}
+        if check and (not obs.get('broker_checked_at') or check['observed_at']>=obs['broker_checked_at']):
+            valid=check['settings_generation']==generation
+            data['observation']={**obs,'connected':check['connected'] if valid else None,'broker_checked_at':check['observed_at'],'reason':check.get('reason') if valid else 'Settings changed after broker check'}
         data['telegram']['deliveries'].sort(key=lambda r:r['updated'],reverse=True)
         data['telegram']['deliveries']=data['telegram']['deliveries'][:20]
         return data
 
-    def deliver(self,key,text,now,*,resolve,send):
+    def deliver(self,key,text,now,*,resolve,send,refresh_failed=False):
         """Stable notification key, private pairing and no database lock during HTTP.
 
         Definite rejection may retry; ambiguous send or crash remains UNKNOWN.
@@ -215,13 +228,14 @@ class Operations:
                 if not pairing_error and row[2] is not None and row[2]!=target:
                     db.execute("UPDATE job_runs SET state='PAIRING_CHANGED',updated=? WHERE user=? AND key=?",(at,self.user,key));return False
                 # A retry retains the original message rather than changing its meaning.
-                body=row[0];text=json.loads(body)['text']
+                if not (refresh_failed and row[1]=='FAILED'):
+                    body=row[0];text=json.loads(body)['text']
             if not chat:
                 state='PAIRING_UNAVAILABLE' if pairing_error else 'UNPAIRED'
             else:
                 state='SENDING'
             db.execute('''INSERT INTO job_runs(user,key,kind,body,state,updated,target,attempts) VALUES(?,?,'delivery',?,?,?,?,?)
-                ON CONFLICT(user,key) DO UPDATE SET state=excluded.state,updated=excluded.updated,target=COALESCE(job_runs.target,excluded.target),attempts=job_runs.attempts+excluded.attempts''',
+                ON CONFLICT(user,key) DO UPDATE SET body=excluded.body,state=excluded.state,updated=excluded.updated,target=COALESCE(job_runs.target,excluded.target),attempts=job_runs.attempts+excluded.attempts''',
                 (self.user,key,body,state,at,target,int(bool(chat))))
         if not chat:return False
         try:
@@ -249,9 +263,11 @@ class Operations:
         text=(f"{self.user.capitalize()} · {'DRY RUN · ' if dry_run else ''}SELL incomplete · {event['timestamp']}\n"
               f"{event['symbol']} · {event['order_ref']}\nFilled {event['filled']}/{event['filled']+event['remaining']} · Remaining {event['remaining']}\n"
               f"Status {event['status']} · Cancellation {event['cancel_state']}\n"
-              "Last confirmed fills. Do not overlap while cancellation is unconfirmed.")
+              "Cutoff snapshot: later fills may change this status. Check current broker status before any manual action. Do not overlap while cancellation is unconfirmed.")
+        if 'latest_status' in event:
+            text+=f"\nLatest confirmed: filled {event['latest_filled']} · {event['latest_status']} · cancellation {event['latest_cancel_state']}"
         key=('dry:' if dry_run else '')+'sell:'+sha256(str(event['order_ref']).encode()).hexdigest()
-        if not self.deliver(key,text,now,resolve=resolve,send=send):raise DeliveryUnknown('Private alert not confirmed')
+        if not self.deliver(key,text,now,resolve=resolve,send=send,refresh_failed=True):raise DeliveryUnknown('Private alert not confirmed')
 
     def closing_message(self,plan,now,*,resolve,send,dry_run=False):
         if plan['user']!=self.user or plan['trade_date']!=stamp(now)[:10]:raise ValueError('Foreign or stale report')
@@ -374,7 +390,60 @@ def fixture_inputs(user, session, prior, now, scenario):
     return plan,inputs
 
 
-def rehearsal_tick(root, sessions, *, clock, scenarios, resolve=None, send=None):
+
+def recorded_provider(root, path, expected_hash, sessions):
+    """Read a private reviewed, sanitized capture; never contact Dhan or a live ledger.
+
+    Version 1 captures normalized per-account ledger snapshots, verified sealed
+    EOD inputs and timestamped quote/cash/ownership samples. The SHA-256 pins
+    the exact reviewed file; it is not a claim about broker provenance. No clock
+    rebasing: replay at the recorded timestamp or supply a current-day capture.
+    """
+    from .strategy import build_plan
+    from .tickets import normalize_dhan_quotes, amount
+    from .instruments import parse_master, resolve
+    root=rehearsal_root(root);path=Path(path).absolute()
+    if not path.resolve().is_relative_to(root.parent.resolve()):
+        raise ValueError('Capture must be inside the isolated rehearsal directory')
+    _check_file(path)
+    raw=path.read_bytes()
+    if not isinstance(expected_hash,str) or sha256(raw).hexdigest()!=expected_hash:
+        raise ValueError('Recorded capture hash mismatch')
+    data=json.loads(raw)
+    if set(data)!= {'version','master_csv','sessions'} or data['version']!=1:
+        raise ValueError('Invalid recorded capture format')
+    master=parse_master(data['master_csv'])
+    fields={'observed_at','quote_snapshot','trade_timezone','eligible_strategy_cash_paise',
+            'eligible_broker_cash_paise','reserved_buy_paise','open_buys','open_sells',
+            'verified_sellable','fee_fixed_paise','fee_per_share_paise'}
+    def provider(user,day,prior,now,scenario):
+        record=data['sessions'][day][user]
+        if set(record)!= {'snapshot','panel','status','archive','samples'}:
+            raise ValueError('Invalid reviewed account capture')
+        plan=build_plan(record['snapshot'],record['panel'],record['status'],record['archive'],day,lambda d:d.isoformat() in sessions)
+        if plan['signal_date']!=prior:
+            raise ValueError('Recorded session mismatch')
+        candidates=[]
+        for sample in record['samples']:
+            if set(sample)!=fields:raise ValueError('Invalid captured evidence')
+            at=datetime.fromisoformat(sample['observed_at'])
+            if not aware(at):raise ValueError('Capture offset required')
+            if 0<=(now-at).total_seconds()<=5:candidates.append((at,sample))
+        if not candidates:raise ValueError('No fresh recorded sample')
+        observed,sample=max(candidates,key=lambda x:x[0])
+        instruments={}
+        for item in [*plan['holdings'],*plan['buy_candidates']]:
+            try:instruments[item['symbol']]=resolve(master,item['symbol'])
+            except ValueError:continue
+        quotes=normalize_dhan_quotes(sample['quote_snapshot'],instruments,trade_timezone=sample['trade_timezone'])
+        fixed=amount(sample['fee_fixed_paise']);per_share=amount(sample['fee_per_share_paise'])
+        inputs={k:sample[k] for k in ('eligible_strategy_cash_paise','eligible_broker_cash_paise','reserved_buy_paise','open_buys','verified_sellable')}
+        return plan,dict(**inputs,open_sells=set(sample['open_sells']),instruments=instruments,quotes=quotes,
+                         max_quote_age_seconds=5,fee_reserve=lambda side,sid,q,p:fixed+per_share*q,observed_at=observed)
+    return provider
+
+
+def rehearsal_tick(root, sessions, *, clock, scenarios, resolve=None, send=None, provider=None):
     """Single bounded scheduler tick. No Dhan calls or actual UserLedger writes.
 
     Default sender is an isolated synthetic recipient; an operator may inject an
@@ -385,6 +454,7 @@ def rehearsal_tick(root, sessions, *, clock, scenarios, resolve=None, send=None)
     root=rehearsal_root(root);now=clock().astimezone(IST)
     day=now.date().isoformat();current=now.time()
     if set(scenarios)!= {'udit','aman'}:raise ValueError('Both fixtures required')
+    provider=provider or fixture_inputs
     if (resolve is None)!=(send is None):raise ValueError('Supply paired notification callbacks')
     if send is None:
         resolve=lambda u:'101' if u=='udit' else '202'
@@ -399,21 +469,22 @@ def rehearsal_tick(root, sessions, *, clock, scenarios, resolve=None, send=None)
             return {'user':user,'reason':reason,'dry_run':True,'real_broker_calls':0,'orders':j.orders()}
         try:
             # Always reconcile overdue orders even if today's calendar is unavailable.
-            e.poll();e.cutoff()
+            if current<time(15,25):e.poll()
+            e.cutoff()
             if not valid or not previous:return result('FAILED','Session or prior reviewed date unavailable')
             if time(15,10)<=current<time(15,20):
-                p,x=fixture_inputs(user,day,previous,now,scenarios[user]);view=j.prepare(p,now=now,settings_generation=j.context()['settings_generation'],**x)
+                p,x=provider(user,day,previous,now,scenarios[user]);view=j.prepare(p,now=now,settings_generation=j.context()['settings_generation'],**x)
                 ops.ticket_message(view,now,resolve=resolve,send=send,dry_run=True)
             elif time(15,20)<=current<time(15,25):
                 # Never fabricate a missed 15:10 ticket, never approve via UI.
                 for t in j.view(now)['tickets']:
                     if t['state'] not in ('PREVIEW','APPROVED') or j.context()['mode']!='Automatic':continue
-                    def load(u,d):return fixture_inputs(u,d,previous,clock(),scenarios[u])[0]
-                    def collect(u,p):return fixture_inputs(u,day,previous,clock(),scenarios[u])[1]
+                    def load(u,d):return provider(u,d,previous,clock(),scenarios[u])[0]
+                    def collect(u,p):return provider(u,day,previous,clock(),scenarios[u])[1]
                     try:e.submit_current(t['version'],load_current=load,collect_inputs=collect)
                     except TicketConflict:continue
             elif current>=time(15,30):
-                e.poll();e.cutoff();ops.closing_message(j.view(now),now,resolve=resolve,send=send,dry_run=True)
+                e.cutoff();ops.closing_message(j.view(now),now,resolve=resolve,send=send,dry_run=True)
             return result('OK','Verification only')
         except Exception:
             return result('FAILED','Rehearsal step unavailable')

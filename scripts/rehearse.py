@@ -1,11 +1,11 @@
-"""Operator-only synthetic rehearsal CLI. No live credentials or transport."""
+"""Operator-only synthetic or reviewed recorded-input rehearsal CLI. No live credentials or transport."""
 import argparse
 from datetime import datetime, timezone
 from pathlib import Path
 import json
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from executor.jobs import rehearsal_root, rehearsal_tick, reviewed_sessions
+from executor.jobs import rehearsal_root, rehearsal_tick, reviewed_sessions, recorded_provider
 from executor.account_store import AccountStore
 from executor.tickets import IST
 
@@ -20,6 +20,8 @@ def main():
     p.add_argument('--previous-calendar-sha256')
     p.add_argument('--udit',choices=('partial-sell','buy','no-signal'),default='partial-sell')
     p.add_argument('--aman',choices=('partial-sell','buy','no-signal'),default='no-signal')
+    p.add_argument('--recorded',type=Path,help='Private reviewed normalized capture in rehearsal directory')
+    p.add_argument('--recorded-sha256')
     p.add_argument('--fixture-automatic',action='store_true',help='Initialization only: set synthetic account preference')
     args=p.parse_args()
     if args.init:
@@ -39,7 +41,7 @@ def main():
         # Cutoff/poll still run for previously recorded fixture orders.
         dates=frozenset()
     result=rehearsal_tick(root,dates,clock=clock,scenarios={'udit':args.udit,'aman':args.aman})
-    print(json.dumps({'at':now.isoformat(),'dry_run':True,'delivery':'FAKE', 'accounts':[{'user':x['user'],'reason':x['reason'],'real_broker_calls':x['real_broker_calls'],'orders':len(x['orders'])} for x in result]},sort_keys=True))
+    print(json.dumps({'at':now.isoformat(),'dry_run':True,'input_mode':'RECORDED' if provider else 'SYNTHETIC','delivery':'FAKE', 'accounts':[{'user':x['user'],'reason':x['reason'],'real_broker_calls':x['real_broker_calls'],'orders':len(x['orders'])} for x in result]},sort_keys=True))
     if any(x['reason']!='Verification only' for x in result):raise SystemExit(1)
 
 if __name__=='__main__':main()

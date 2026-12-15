@@ -395,6 +395,9 @@ class PortfolioJournal(ExecutionJournal):
             if not final:provisional.add(s)
             if e['type']=='sell' or synced:
                 owned[s]=owned.get(s,0)+(q if e['type']=='buy' else -q)
+        if snapshot is not None:
+            actual={p['symbol']:p['quantity'] for p in snapshot['positions']}
+            unready.update(s for s in set(owned)|set(actual) if owned.get(s,0)!=actual.get(s,0))
         return {'owned':owned,'personal_imported':personal,'pending_symbols':sorted(unready),'provisional_fee_symbols':sorted(provisional)}
 
     def eligibility(self, *, broker_cash, strategy_cash, broker_delivery, personal_quantity,

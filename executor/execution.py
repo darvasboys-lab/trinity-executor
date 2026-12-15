@@ -1,5 +1,10 @@
 """Phase 06 order lifecycle; injected offline broker only, no network wiring."""
-from datetime import time
+from datetime import time, timedelta
+from concurrent.futures import ThreadPoolExecutor, wait
+from decimal import Decimal
+from threading import Event
+import os
+import fcntl
 from hashlib import sha256
 import json
 
@@ -33,12 +38,14 @@ class ExecutionJournal(TicketJournal):
                 cancel_state TEXT NOT NULL DEFAULT 'NONE', alert_sent INTEGER NOT NULL DEFAULT 0,
                 alert_error INTEGER NOT NULL DEFAULT 0, reason TEXT,
                 UNIQUE(user,order_id))''')
+            if "alert_body" not in {r[1] for r in db.execute("PRAGMA table_info(broker_orders)")}:
+                db.execute("ALTER TABLE broker_orders ADD COLUMN alert_body TEXT")
             db.execute('''CREATE TABLE IF NOT EXISTS fills (
                 user TEXT NOT NULL, trade_ref TEXT NOT NULL, version TEXT NOT NULL,
                 quantity INTEGER NOT NULL, price_paise INTEGER NOT NULL, body TEXT NOT NULL,
                 PRIMARY KEY(user,trade_ref))''')
 
-    def claim(self, version, fresh, now, *, client_id, tick, eligible_cash, sellable):
+    def claim(self, version, fresh, now, *, client_id, tick, eligible_cash, sellable, reprice=False, fee_reserve=None, deadline=None, clock=None):
         """Trusted fresh ticket + eligibility from Phase 05/07; never browser input.
 
         eligible_cash is the current eligible CNC cash BEFORE journal commitments.
@@ -60,8 +67,37 @@ class ExecutionJournal(TicketJournal):
                 raise TicketConflict('Not approved or already claimed')
             if mode not in ('Manual Approval','Automatic') or ticket['mode']!=mode:
                 raise TicketConflict('Mode changed')
-            if fresh.get('ledger_revision')!=ticket['ledger_revision'] or ticket_version(fresh)!=ticket['terms_version']:
-                raise TicketConflict('Material terms changed; refresh approval')
+            changed=fresh.get('ledger_revision')!=ticket['ledger_revision'] or ticket_version(fresh)!=ticket['terms_version']
+            if changed:
+                if not reprice:
+                    raise TicketConflict('Material terms changed; refresh approval')
+                fixed=('user','strategy','signal_date','trade_date','symbol','sector','security_id','side','product','mode')
+                if any(fresh.get(k)!=ticket.get(k) for k in fixed):
+                    raise TicketConflict('Material identity changed; refresh approval')
+                original=dict(ticket)
+                ticket=dict(fresh)
+                ticket.pop('version',None)
+                if mode=='Manual Approval':
+                    if abs(Decimal(ticket['limit_price'])/Decimal(original['limit_price'])-1)>Decimal('0.02'):
+                        raise TicketConflict('Price moved more than 2%; refresh approval')
+                    q=min(ticket['quantity'],original['quantity'])
+                    if fee_reserve is None:
+                        raise TicketConflict('Fee evidence unavailable')
+                    price=paise(ticket['limit_price'])
+                    if ticket['side']=='BUY':
+                        from .tickets import affordable
+                        q=min(q,affordable(cost,price,lambda n:fee_reserve('BUY',ticket['security_id'],n,price)))
+                    if q<=0:
+                        raise TicketConflict('Approved spending cap insufficient')
+                    ticket['quantity']=q
+                    ticket['fee_reserve_paise']=fee_reserve(ticket['side'],ticket['security_id'],q,price)
+                ticket['terms_version']=ticket_version(ticket)
+                ticket['approved_terms']=original if mode=='Manual Approval' else None
+                cost=ticket['quantity']*paise(ticket['limit_price'])+ticket['fee_reserve_paise'] if ticket['side']=='BUY' else 0
+                if mode=='Manual Approval' and ticket['side']=='BUY' and cost>row[3]:
+                    raise TicketConflict('Approved spending cap exceeded')
+                db.execute('UPDATE order_intents SET body=?,reserved_paise=? WHERE user=? AND version=?',
+                           (json.dumps(ticket,sort_keys=True),cost,self.user,version))
             if db.execute("SELECT 1 FROM order_intents WHERE user=? AND symbol=? AND (state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING') OR (side='BUY' AND state IN ('FILLED','CANCELLED','EXPIRED') AND reserved_paise>0))",(self.user,ticket['symbol'])).fetchone():
                 raise TicketConflict('Outstanding order for symbol')
             if ticket['side']=='SELL':
@@ -71,6 +107,10 @@ class ExecutionJournal(TicketJournal):
                 committed=db.execute("SELECT COALESCE(SUM(reserved_paise),0) FROM order_intents WHERE user=? AND state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING','FILLED','CANCELLED','EXPIRED')",(self.user,)).fetchone()[0]
                 if type(eligible_cash) is not int or committed+cost>eligible_cash:
                     raise TicketConflict('Eligible cash insufficient')
+            if clock is not None:
+                at=self._clock(clock())
+                if at.date()!=now.date() or not time(15,20)<=at.time()<time(15,25) or (deadline is not None and at>deadline):
+                    raise TicketConflict('Quote fetch or submission window expired before claim')
             correlation='tm'+sha256(f"{self.user}:{ticket['trade_date']}:{ticket['side']}:{ticket['symbol']}".encode()).hexdigest()[:28]
             request=payload(ticket,correlation,client_id,tick)
             db.execute('INSERT INTO broker_orders(user,version,correlation,client_id) VALUES (?,?,?,?)',(self.user,version,correlation,client_id))
@@ -79,11 +119,11 @@ class ExecutionJournal(TicketJournal):
 
     def orders(self):
         with self.store._connection() as db:
-            rows=db.execute('''SELECT i.version,i.body,i.state,b.correlation,b.client_id,b.order_id,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason
+            rows=db.execute('''SELECT i.version,i.body,i.state,b.correlation,b.client_id,b.order_id,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason,b.alert_body
                 FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND b.user=?''',(self.user,self.user)).fetchall()
         return [{**json.loads(body),'version':v,'state':s,'correlation':c,'client_id':cid,'order_id':oid,
-                 'filled':n,'cancel_state':cs,'alert_sent':bool(a),'alert_error':bool(e),'reason':r}
-                for v,body,s,c,cid,oid,n,cs,a,e,r in rows]
+                 'filled':n,'cancel_state':cs,'alert_sent':bool(a),'alert_error':bool(e),'reason':r,'alert_body':json.loads(ab) if ab else None}
+                for v,body,s,c,cid,oid,n,cs,a,e,r,ab in rows]
 
     def acknowledge(self, version, order_id):
         if not isinstance(order_id,str) or not order_id:
@@ -165,10 +205,10 @@ class ExecutionJournal(TicketJournal):
             reserve=0 if new=='REJECTED' or (new in ('CANCELLED','EXPIRED') and not filled) or t['side']=='SELL' else filled*paise(t['limit_price'])+t['fee_reserve_paise'] if new in ('CANCELLED','EXPIRED') else None
             db.execute('UPDATE order_intents SET state=?,reserved_paise=COALESCE(?,reserved_paise) WHERE user=? AND version=?',(new,reserve,self.user,version))
 
-    def cancel_claim(self, version):
+    def cancel_claim(self, version, *, recovered=False):
         with self.store._connection() as db:
             db.execute('BEGIN IMMEDIATE')
-            changed=db.execute("UPDATE broker_orders SET cancel_state='REQUESTED' WHERE user=? AND version=? AND order_id IS NOT NULL AND cancel_state='NONE' AND EXISTS(SELECT 1 FROM order_intents WHERE version=? AND user=? AND state IN ('ACK','PARTIAL','UNKNOWN','CLAIMED'))",(self.user,version,version,self.user)).rowcount
+            changed=db.execute("UPDATE broker_orders SET cancel_state='REQUESTED' WHERE user=? AND version=? AND order_id IS NOT NULL AND (cancel_state='NONE' OR (? AND cancel_state IN ('REQUESTED'))) AND EXISTS(SELECT 1 FROM order_intents WHERE version=? AND user=? AND state IN ('ACK','PARTIAL','UNKNOWN','CLAIMED','CANCEL_PENDING'))",(self.user,version,int(recovered),version,self.user)).rowcount
             if changed:db.execute("UPDATE order_intents SET state='CANCEL_PENDING' WHERE version=? AND user=?",(version,self.user))
             return bool(changed)
 
@@ -176,6 +216,11 @@ class ExecutionJournal(TicketJournal):
         if result not in ('ACKNOWLEDGED','UNKNOWN','REJECTED'):raise ValueError('Invalid cancellation result')
         with self.store._connection() as db:
             db.execute("UPDATE broker_orders SET cancel_state=? WHERE user=? AND version=? AND cancel_state='REQUESTED'",(result,self.user,version))
+
+    def remember_alert(self,version,event):
+        with self.store._connection() as db:
+            db.execute('UPDATE broker_orders SET alert_body=COALESCE(alert_body,?) WHERE user=? AND version=?',
+                       (json.dumps(event,sort_keys=True),self.user,version))
 
     def alert_result(self,version,success):
         with self.store._connection() as db:
@@ -198,11 +243,18 @@ class OfflineExecutor:
             raise ValueError('Foreign account broker')
         self.journal=journal;self.broker=broker;self.notify=notify;self.clock=clock
 
-    def submit(self,version,fresh,*,tick,eligible_cash=None,sellable=None):
+    def submit(self,version,fresh,*,tick,eligible_cash=None,sellable=None,deadline=None,reprice=False,fee_reserve=None):
         j=self.journal
-        request=j.claim(version,fresh,self.clock(),client_id=self.broker.client_id,tick=tick,eligible_cash=eligible_cash,sellable=sellable)
+        request=j.claim(version,fresh,self.clock(),client_id=self.broker.client_id,tick=tick,eligible_cash=eligible_cash,sellable=sellable,reprice=reprice,fee_reserve=fee_reserve,deadline=deadline,clock=self.clock)
         # A crash after claim is ambiguous; reconcile only, never re-place.
         if not j.preflight(version,self.clock()):return
+        at=j._clock(self.clock())
+        if not time(15,20)<=at.time()<time(15,25) or at.date().isoformat()!=fresh['trade_date'] or (deadline is not None and at>deadline):
+            # No transmission has occurred. Preserve intent, explicitly NOT_SENT.
+            with j.store._connection() as db:
+                db.execute("UPDATE order_intents SET state='NOT_SENT',reserved_paise=0 WHERE user=? AND version=? AND state='CLAIMED'",(j.user,version))
+                db.execute("UPDATE broker_orders SET reason='Quote fetch expired before send',cancel_state='NOT_NEEDED' WHERE user=? AND version=?",(j.user,version))
+            return
         try:oid=self.broker.place(request);j.acknowledge(version,oid)
         except DefiniteRejection:j.reject(version)
         except Exception:j.unknown(version);j.note(version,'Submission acceptance uncertain')
@@ -215,24 +267,65 @@ class OfflineExecutor:
             except Exception:j.note(row['version'],'Broker observation unavailable or inconsistent')
 
     def cutoff(self):
+        # Per-account cutoff serialization only. A dead process releases flock;
+        # no HTTP call under SQLite transaction and no global account governor.
+        j=self.journal
+        fd=os.open(j.store.db.parent/'cutoff.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+        try:
+            try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:return
+            self._cutoff()
+        finally:os.close(fd)
+
+    def _cutoff(self):
         j=self.journal;now=j._clock(self.clock())
         def due(row):
-            return row['trade_date']<now.date().isoformat() or (row['trade_date']==now.date().isoformat() and now.time()>=time(15,25))
-        # Refresh status before deciding; on a failed read use explicitly last-known fills.
-        # Never wait for cancellation response before issuing the alert.
-        if any(due(row) and row['state'] in OPEN for row in j.orders()):
-            self.poll()
-        for row in j.orders():
-            if not due(row) or row['client_id']!=self.broker.client_id or row['side']!='SELL' or row['filled']>=row['quantity'] or row['alert_sent'] or row['state']=='NOT_SENT':continue
-            event=dict(user=j.user,symbol=row['symbol'],order_ref=row['order_id'] or row['correlation'],filled=row['filled'],remaining=row['quantity']-row['filled'],timestamp=now.isoformat(),cancel_state='NOT_REQUESTED' if row['cancel_state']=='NONE' else row['cancel_state'],status=row['state'],warning='Last confirmed fills; do not overlap while cancellation unconfirmed.')
+            return row['client_id']==self.broker.client_id and (row['trade_date']<now.date().isoformat() or (row['trade_date']==now.date().isoformat() and now.time()>=time(15,25)))
+        # Brief opportunistic refresh in parallel. Slow lookup cannot hold the
+        # alert or cancellation hostage. All transport calls must be bounded.
+        initial=[r for r in j.orders() if due(r) and r['state'] in OPEN]
+        def refresh(row):
+            try:
+                report=self.broker.lookup(row['correlation'])
+                j.reconcile(row['version'],report)
+                return bool(report and report['status']=='OPEN')
+            except Exception:return False
+        pool=ThreadPoolExecutor(max_workers=max(1,len(initial)))
+        reads={r['version']:pool.submit(refresh,r) for r in initial}
+        wait(reads.values(),timeout=0.15)
+        tasks=[]
+        def alert(row,started):
+            prior=row['alert_body']
+            event=prior or dict(user=j.user,symbol=row['symbol'],order_ref=row['order_id'] or row['correlation'],filled=row['filled'],remaining=row['quantity']-row['filled'],timestamp=now.isoformat(),cancel_state='NOT_REQUESTED' if row['cancel_state']=='NONE' else row['cancel_state'],status=row['state'],warning='Last confirmed fills; do not overlap while cancellation unconfirmed.')
+            j.remember_alert(row['version'],event)
+            if prior and (row['filled']!=prior['filled'] or row['state']!=prior['status'] or row['cancel_state']!=prior['cancel_state']):
+                event={**event,'latest_filled':row['filled'],'latest_status':row['state'],'latest_cancel_state':row['cancel_state']}
+            started.set()
             try:self.notify(j.user,event);j.alert_result(row['version'],True)
             except Exception:j.alert_result(row['version'],False)
-        for row in j.orders():
-            if not due(row) or row['client_id']!=self.broker.client_id or row['state'] not in OPEN or not row['order_id']:continue
-            if not j.cancel_claim(row['version']):continue
+        def cancel(row,started):
+            started.wait(timeout=0.15)
+            read=reads.get(row['version'])
+            # Only a fresh verified still-open observation permits resuming a
+            # previously requested/uncertain cancellation after a crash.
+            recovered=bool(read and read.done() and read.result())
+            if not j.cancel_claim(row['version'],recovered=recovered):return
             try:result='ACKNOWLEDGED' if self.broker.cancel(row['order_id']) else 'REJECTED'
             except Exception:result='UNKNOWN'
             j.cancel_result(row['version'],result)
+        rows=[r for r in j.orders() if due(r)]
+        with ThreadPoolExecutor(max_workers=max(1,2*len(rows))) as actions:
+            for row in rows:
+                started=Event()
+                if row['side']=='SELL' and not row['alert_sent'] and row['state']!='NOT_SENT' and (row['filled']<row['quantity'] or row['alert_body']):
+                    tasks.append(actions.submit(alert,row,started))
+                else:started.set()
+                if row['state'] in OPEN and row['order_id']:
+                    tasks.append(actions.submit(cancel,row,started))
+            for f in tasks:f.result()
+        # Finish bounded reads, then reconcile newly discovered order IDs on the
+        # next scheduler tick. Never submit another order during recovery.
+        pool.shutdown(wait=True)
 
     def submit_current(self,version,*,load_current,collect_inputs):
         """Recompute approved terms from current trusted read-only evidence.
@@ -251,15 +344,26 @@ class OfflineExecutor:
         if now.date()!=before.date() or observed.date()!=now.date() or not 0<=(now-observed).total_seconds()<=inputs['max_quote_age_seconds']:
             raise TicketConflict('Execution evidence expired')
         if load_current(j.user,session)!=plan:raise TicketConflict('Actual portfolio or signal changed')
+        now=j._clock(self.clock())
+        if now>observed+timedelta(seconds=min(5,inputs['max_quote_age_seconds'])):
+            raise TicketConflict('Execution quote fetch expired')
         # Keep external cash cap separate from journal reservations, to avoid double subtraction.
         a,b=inputs['eligible_strategy_cash_paise'],inputs['eligible_broker_cash_paise']
         eligible=max(0,min(plan['cash_paise'],a,b)-inputs['reserved_buy_paise']) if a is not None and b is not None else None
+        original_plan,original_inputs=plan,inputs
         plan,inputs=j.execution_commitments(plan,inputs)
         result=prepare_tickets(plan,user=j.user,mode=j.context()['mode'],now=now,**inputs)
         fresh=next((t for t in result['tickets'] if (t['symbol'],t['side'])==(saved['symbol'],saved['side'])),None)
         if fresh is None:raise TicketConflict('Current ticket no longer eligible')
+        used={fresh['symbol']}|({h['symbol'] for h in plan['holdings']} if fresh['side']=='BUY' else set())
+        deadline=min([observed+timedelta(seconds=min(5,inputs['max_quote_age_seconds']))]+[inputs['quotes'][symbol].received_at+timedelta(seconds=min(5,inputs['max_quote_age_seconds'])) for symbol in used])
+        if j._clock(self.clock())>deadline:raise TicketConflict('Execution quote fetch expired')
+        if saved['mode']=='Manual Approval' and abs(Decimal(fresh['limit_price'])/Decimal(saved['limit_price'])-1)>Decimal('0.02'):
+            # Replace the preview, not the claimed business intent; old approval is invalid.
+            j.prepare(original_plan,now=j._clock(self.clock()),observed_at=observed,settings_generation=j.context()['settings_generation'],**original_inputs)
+            raise TicketConflict('Price moved more than 2%; refresh approval')
         self.submit(version,fresh,tick=inputs['instruments'][fresh['symbol']].tick_size,
-                    eligible_cash=eligible,sellable=inputs['verified_sellable'].get(fresh['symbol']))
+                    eligible_cash=eligible,sellable=inputs['verified_sellable'].get(fresh['symbol']),deadline=deadline,reprice=True,fee_reserve=inputs['fee_reserve'])
 
 
 def order_json(request):

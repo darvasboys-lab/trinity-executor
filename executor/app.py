@@ -128,10 +128,18 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
     def test_dhan(request: Request):
         user, store = account(request, True)
         if dry_run: raise HTTPException(409, 'Verification-only account; no Dhan contact')
+        generation=TicketJournal(store).context()['settings_generation']
+        ops=Operations(store)
         try:
-            return {'user': user, **test_connection(store)}
+            evidence=test_connection(store)
+            # Initial token creation may change generation during the check;
+            # preserve the starting generation, never bless a concurrent setup.
+            ops.connection(clock(),connected=True,evidence=evidence,generation=generation)
+            return {'user': user, **evidence}
         except DhanError as exc:
-            return JSONResponse({'user': user, 'connected': False, **exc.details()}, status_code=503)
+            evidence=exc.details()
+            ops.connection(clock(),connected=False,evidence=evidence,generation=generation)
+            return JSONResponse({'user': user, 'connected': False, **evidence}, status_code=503)
         except Exception:
             return JSONResponse({'user': user, 'connected': False, 'reason': 'private_settings_unavailable'}, status_code=503)
 

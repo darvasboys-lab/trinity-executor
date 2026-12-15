@@ -108,6 +108,8 @@ def test_a02_failed_recheck_invalidates_previous_identity(bad):
     calls = []
     def broker(req):
         calls.append(req.url.path)
+        if req.url.path.endswith('/holdings'):
+            return httpx.Response(200,json=[{'dhanClientId':'101','totalQty':2}])
         assert req.url.path.endswith('/fundlimit')
         return httpx.Response(200, json=bad if len(calls)>1 else
                               {'dhanClientId':'101','availableBalance':0})
@@ -115,8 +117,12 @@ def test_a02_failed_recheck_invalidates_previous_identity(bad):
     assert reader.funds()['available_trading_balance'] == '0'
     with pytest.raises(DhanError):
         reader.funds()
-    with pytest.raises(DhanError):
-        reader.holdings()
+    if bad['dhanClientId']!='101':
+        with pytest.raises(DhanError):reader.holdings()
+        assert calls[-1].endswith('/fundlimit')
+    else:
+        assert reader.holdings()==[{'dhanClientId':'101','totalQty':2}]
+        assert calls[-1].endswith('/holdings')
     assert len(calls) == 3
 
 

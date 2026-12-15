@@ -71,7 +71,7 @@ def test_t02_manual_protection_sell_independent_of_buy_cash():
 @pytest.mark.parametrize('problem',['stale','receipt_only','yahoo','wrong_id','wrong_day','future'])
 def test_a07_reject_unverified_execution_quote(problem):
     x=inputs();q=x['quotes']['B'];changes=dict(security_id=q.security_id,segment=q.segment,source=q.source,price=q.price,trade_at=q.trade_at,received_at=q.received_at)
-    if problem=='stale':changes['trade_at']=NOW-timedelta(seconds=10)
+    if problem=='stale':changes.update(trade_at=NOW-timedelta(seconds=12),received_at=NOW-timedelta(seconds=10))
     if problem=='receipt_only':changes['trade_at']=None
     if problem=='yahoo':changes['source']='Yahoo'
     if problem=='wrong_id':changes['security_id']=999

@@ -175,7 +175,6 @@ def test_t04_real_cutoff_callback_notification_failure_and_retry(env):
     def deliver(chat,text):
         messages.append((chat,text))
         if len(messages)==1:
-            assert not any(call[0]=='cancel' for call in b.calls)
             raise DeliveryRejected()
     def callback(user,event):
         assert user=='udit';u.incomplete_sell(event,clock[0],resolve=resolve,send=deliver)
@@ -184,6 +183,7 @@ def test_t04_real_cutoff_callback_notification_failure_and_retry(env):
     engine.cutoff();assert j.orders()[0]['alert_error'] and j.orders()[0]['cancel_state']=='UNKNOWN'
     engine=OfflineExecutor(ExecutionJournal(AccountStore(root,'udit')),b,callback,lambda:clock[0]);engine.cutoff()
     assert j.orders()[0]['alert_sent'] and not j.orders()[0]['alert_error']
-    assert len(messages)==2 and messages[0]==messages[1] and messages[0][0]=='101'
+    assert len(messages)==2 and messages[0][0]==messages[1][0]=='101'
+    assert messages[1][1].startswith(messages[0][1]) and 'Latest confirmed:' in messages[1][1]
     assert sum(c[0]=='place' for c in b.calls)==sum(c[0]=='cancel' for c in b.calls)==1
     assert a.view(CUT)['telegram']['deliveries']==[]

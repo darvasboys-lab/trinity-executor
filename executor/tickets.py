@@ -49,7 +49,7 @@ def verified_price(instrument, quote, now, max_age_seconds):
         raise ValueError('Executable Dhan quote unavailable')
     traded,received=quote.trade_at.astimezone(IST),quote.received_at.astimezone(IST)
     if (traded.date()!=now.date() or traded.time()<time(9,15)
-            or not traded<=received<=now or (now-traded).total_seconds()>max_age_seconds):
+            or not traded<=received<=now or (now-received).total_seconds()>min(5,max_age_seconds)):
         raise ValueError('Stale or wrong-session Dhan quote')
     return Decimal(paise(quote.price))/100
 
@@ -323,7 +323,9 @@ class TicketJournal:
                           'SELECT side,symbol,sequence,version,settings_generation,body,state,approved_at FROM order_intents WHERE user=? AND session_date=?',(self.user,session))}
             db.execute("UPDATE order_intents SET state='WITHDRAWN',approved_at=NULL,reserved_paise=0 WHERE user=? AND session_date=? AND state IN ('PREVIEW','APPROVED','WITHDRAWN')",(self.user,session))
             keys=set()
-            for ticket in result.pop('tickets'):
+            batch=result.pop('tickets')
+            slack=(result['remaining_buy_cash_paise'] or 0)
+            for ticket in batch:
                 side,symbol=ticket['side'],ticket['symbol']
                 if not re.fullmatch(r'[A-Z0-9][A-Z0-9&._-]{0,39}',symbol) or (side,symbol) in keys:
                     raise ValueError('Invalid or duplicate business symbol')
@@ -331,6 +333,19 @@ class TicketJournal:
                 terms=ticket.pop('version')
                 ticket['terms_version']=terms
                 prev=existing.get((side,symbol))
+                # A manual approval authorizes its original cap and a <=2%
+                # price envelope, not a silent expansion of quantity or cash.
+                # Keep the original approval during ordinary price drift; claim
+                # recomputes final terms and applies the envelope transactionally.
+                if prev and mode=='Manual Approval' and prev[2]==generation and prev[4]=='APPROVED':
+                    original=prev[3]
+                    fixed=('user','strategy','signal_date','trade_date','symbol','sector','security_id','side','product','mode','ledger_revision')
+                    drift=abs(Decimal(ticket['limit_price'])/Decimal(original['limit_price'])-1)
+                    proposed=ticket['quantity']*paise(ticket['limit_price'])+ticket['fee_reserve_paise'] if side=='BUY' else 0
+                    original_cost=original['quantity']*paise(original['limit_price'])+original['fee_reserve_paise'] if side=='BUY' else 0
+                    if 0<drift<=Decimal('0.02') and original_cost-proposed<=slack and all(ticket.get(k)==original.get(k) for k in fixed):
+                        slack-=original_cost-proposed
+                        ticket=original;terms=original['terms_version']
                 same=prev and prev[2]==generation and prev[3]==ticket and prev[4] in ('PREVIEW','APPROVED')
                 seq=prev[0] if same else (prev[0]+1 if prev else 1)
                 version=prev[1] if same else sha256(f'{terms}:{generation}:{seq}'.encode()).hexdigest()
@@ -342,6 +357,7 @@ class TicketJournal:
                     reserved_paise=excluded.reserved_paise,state=excluded.state,approved_at=excluded.approved_at
                     WHERE order_intents.state IN ('PREVIEW','APPROVED','WITHDRAWN')''',
                     (self.user,session,side,symbol,seq,version,generation,json.dumps(ticket,sort_keys=True),cost,state,approved))
+            if result['remaining_buy_cash_paise'] is not None:result['remaining_buy_cash_paise']=slack
             db.execute('''INSERT INTO daily_plans VALUES (?,?,?,?,?,?) ON CONFLICT(user,session_date)
                 DO UPDATE SET observed_at=excluded.observed_at,settings_generation=excluded.settings_generation,
                 ledger_revision=excluded.ledger_revision,body=excluded.body''',

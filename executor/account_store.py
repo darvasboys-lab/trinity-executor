@@ -22,20 +22,23 @@ def _check_file(path):
 
 
 def _create_once(path, data):
-    # Private directory; serialize initialization with the database transaction.
+    # Caller holds the private directory initialization lock. Atomic rename
+    # publishes one inode; no transient hardlink count or crash orphan alias.
+    if path.exists() or path.is_symlink():
+        _check_file(path)
+        return
     fd, name = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        try:
-            os.link(name, path)
-        except FileExistsError:
-            pass
+        os.replace(name, path)
     finally:
-        os.unlink(name)
+        if os.path.exists(name):
+            os.unlink(name)
     _check_file(path)
+
 
 
 class AccountStore:
@@ -54,24 +57,30 @@ class AccountStore:
             private_directory(path)
         self.db = directory / 'executor.sqlite3'
         self.key = directory / 'credentials.key'
-        _create_once(self.db, b'')
-        with self._connection() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            conn.execute("""CREATE TABLE IF NOT EXISTS preferences (
-                id INTEGER PRIMARY KEY CHECK(id=1),
-                mode TEXT NOT NULL CHECK(mode IN ('Manual Approval','Automatic','Paused')),
-                capital_paise INTEGER CHECK(capital_paise >= 0)
-            )""")
-            if 'resume_mode' not in {r[1] for r in conn.execute('PRAGMA table_info(preferences)')}:
-                conn.execute("ALTER TABLE preferences ADD COLUMN resume_mode TEXT NOT NULL DEFAULT 'Manual Approval'")
-            if 'settings_generation' not in {r[1] for r in conn.execute('PRAGMA table_info(preferences)')}:
-                conn.execute('ALTER TABLE preferences ADD COLUMN settings_generation INTEGER NOT NULL DEFAULT 0')
-            conn.execute("INSERT OR IGNORE INTO preferences(id, mode, capital_paise) VALUES (1, 'Manual Approval', NULL)")
-            conn.execute('CREATE TABLE IF NOT EXISTS secrets (id INTEGER PRIMARY KEY CHECK(id=1), ciphertext BLOB NOT NULL)')
-            if conn.execute('SELECT 1 FROM secrets WHERE id=1').fetchone():
-                _check_file(self.key)
-            else:
-                _create_once(self.key, Fernet.generate_key())
+        # Serialize initial publication, including key creation, across processes.
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            _create_once(self.db, b'')
+            with self._connection() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                conn.execute("""CREATE TABLE IF NOT EXISTS preferences (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    mode TEXT NOT NULL CHECK(mode IN ('Manual Approval','Automatic','Paused')),
+                    capital_paise INTEGER CHECK(capital_paise >= 0)
+                )""")
+                if 'resume_mode' not in {r[1] for r in conn.execute('PRAGMA table_info(preferences)')}:
+                    conn.execute("ALTER TABLE preferences ADD COLUMN resume_mode TEXT NOT NULL DEFAULT 'Manual Approval'")
+                if 'settings_generation' not in {r[1] for r in conn.execute('PRAGMA table_info(preferences)')}:
+                    conn.execute('ALTER TABLE preferences ADD COLUMN settings_generation INTEGER NOT NULL DEFAULT 0')
+                conn.execute("INSERT OR IGNORE INTO preferences(id, mode, capital_paise) VALUES (1, 'Manual Approval', NULL)")
+                conn.execute('CREATE TABLE IF NOT EXISTS secrets (id INTEGER PRIMARY KEY CHECK(id=1), ciphertext BLOB NOT NULL)')
+                if conn.execute('SELECT 1 FROM secrets WHERE id=1').fetchone():
+                    _check_file(self.key)
+                else:
+                    _create_once(self.key, Fernet.generate_key())
+        finally:
+            os.close(fd)
 
     @contextmanager
     def _connection(self):
