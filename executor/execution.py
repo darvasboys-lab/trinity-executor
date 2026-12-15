@@ -1,4 +1,4 @@
-"""Durable order lifecycle and Dhan v2 contract; reviewed release gate hard-locked."""
+"""Durable order lifecycle and Dhan v2 contract; operator-reviewed CNC release."""
 from datetime import time, timedelta
 from concurrent.futures import ThreadPoolExecutor, wait
 from decimal import Decimal
@@ -46,9 +46,18 @@ def phase10_authorization(store):
     return {'enabled':False,'phase':9,'authorization_evidence':evidence,'reason':'PHASE_09_HARD_LOCK'}
 
 
-# A future separately audited release must bind this constant to its reviewed
-# commit. No environment variable, HTTP request or marker alone can unlock it.
-LIVE_CNC_RELEASE = None
+# Operator-reviewed deployment identity, supplied consistently to the WebUI
+# and scheduler processes by systemd. An unset or malformed value fails closed.
+# It is not account authorization: the private marker and explicit LIVE choice
+# still bind each user's account, route, product and execution mode.
+def configured_cnc_release():
+    value = os.environ.get('TRINITY_EXECUTOR_CNC_RELEASE', '')
+    if len(value) in (40, 64) and all(c in '0123456789abcdef' for c in value):
+        return value
+    return None
+
+
+LIVE_CNC_RELEASE = configured_cnc_release()
 LIVE_MTF_RELEASE = None  # no live MTF adapter in this release
 
 

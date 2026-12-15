@@ -89,3 +89,24 @@ def test_identity_and_product_change_clear_live_selection(account,monkeypatch):
     store.configure(product='CNC');store.set_live_release(RELEASE)
     store.save_credentials(b'{"client_id":"other","access_token":"fixture"}')
     assert store.selected_live_release() is None and not execution.cnc_authorization(store)['enabled']
+
+
+@pytest.mark.parametrize('value,expected', [(None,None),('',None),('a'*40,'a'*40),('b'*64,'b'*64),('A'*40,None),('a'*39,None),('g'*64,None),(' '+ 'a'*40,None)])
+def test_deployment_release_identity(monkeypatch,value,expected):
+    if value is None:
+        monkeypatch.delenv('TRINITY_EXECUTOR_CNC_RELEASE',raising=False)
+    else:
+        monkeypatch.setenv('TRINITY_EXECUTOR_CNC_RELEASE',value)
+    assert execution.configured_cnc_release()==expected
+
+
+def test_deployment_release_does_not_arm_accounts(account,monkeypatch):
+    root,store,marker,client,headers=account
+    monkeypatch.setenv('TRINITY_EXECUTOR_CNC_RELEASE',RELEASE)
+    monkeypatch.setattr(execution,'LIVE_CNC_RELEASE',execution.configured_cnc_release())
+    assert execution.cnc_authorization(store)['available']
+    assert not execution.cnc_authorization(store)['enabled']
+    assert not execution.cnc_authorization(AccountStore(root,'aman'))['enabled']
+    assert client.post(PREFIX+'/execution-mode',headers=headers(),json={'environment':'LIVE','confirmed':True}).status_code==200
+    assert execution.cnc_authorization(store)['enabled']
+    assert not execution.cnc_authorization(AccountStore(root,'aman'))['enabled']
