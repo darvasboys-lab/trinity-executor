@@ -226,6 +226,12 @@ class TicketJournal:
                 'tickets':[], 'reserved_buy_paise':0, 'actionable':False}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='broker_orders'").fetchone():
             base['orders']=[dict(version=v,symbol=json.loads(raw)['symbol'],side=json.loads(raw)['side'],quantity=json.loads(raw)['quantity'],state=state,order_ref=oid or corr,filled=n,cancel_state=cs,alert_sent=bool(a),alert_error=bool(e),reason=r) for v,raw,state,oid,corr,n,cs,a,e,r in db.execute("SELECT i.version,i.body,i.state,b.order_id,b.correlation,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND (i.session_date=? OR i.state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING'))",(self.user,session))]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owned_lots'").fetchone():
+            allocations=db.execute("SELECT kind,event,fee_final,synced FROM owned_lots WHERE user=? AND kind NOT IN ('PERSONAL','IMPORT_MANIFEST')",(self.user,)).fetchall()
+            unallocated=db.execute('SELECT COUNT(*) FROM fills f LEFT JOIN owned_lots l ON f.user=l.user AND f.trade_ref=l.trade_ref WHERE f.user=? AND l.trade_ref IS NULL',(self.user,)).fetchone()[0]
+            base['accounting']={'pending_count':unallocated+sum(not r[3] for r in allocations),
+                                'provisional_fee_symbols':sorted({json.loads(r[1])['symbol'] for r in allocations if not r[2]}),
+                                'import_confirmed':bool(db.execute("SELECT 1 FROM owned_lots WHERE user=? AND kind='IMPORT_MANIFEST'",(self.user,)).fetchone()) and all(r[3] for r in allocations if r[0]=='IMPORT')}
         if not saved:
             return {**base,'reason':'No current ticket plan'}
         stamp, old_generation, body = saved
@@ -269,6 +275,8 @@ class TicketJournal:
                 else:open_sells.add(symbol)
             if side=='BUY' and state in ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING','FILLED','CANCELLED','EXPIRED'):
                 reserved+=cost
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owned_lots'").fetchone():
+            open_sells.update(s for (s,) in db.execute("SELECT DISTINCT i.symbol FROM fills f JOIN order_intents i ON f.version=i.version AND f.user=i.user LEFT JOIN owned_lots l ON f.user=l.user AND f.trade_ref=l.trade_ref WHERE f.user=? AND i.side='SELL' AND (l.synced IS NULL OR l.synced=0)",(self.user,)))
         plan['buy_candidates']=[c for c in plan['buy_candidates'] if ('BUY',c['symbol']) not in excluded]
         open_sells.update(s for side,s in excluded if side=='SELL')
         inputs.update(open_buys=open_buys,open_sells=open_sells,reserved_buy_paise=reserved)

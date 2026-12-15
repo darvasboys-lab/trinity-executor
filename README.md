@@ -2,7 +2,7 @@
 
 Independent execution companion for an actual equity portfolio. Manual Approval is the default; Automatic and Paused are saved preferences. CNC delivery first; MTF is a later extension. No paper trading or model portfolio dependency.
 
-**Phase 06 offline source milestone.** Private tickets, durable order claims, correlation reconciliation, fill deduplication and cutoff handling tested with fake broker/MockTransport only. See [Phase 06](docs/PHASE_06.md). No live broker mutation adapter, scheduler or deployment.
+**Phase 07 offline source milestone.** Private tickets, offline order lifecycle, verified ownership allocation and actual ledger API accounting tested in isolated databases. See [Phase 07](docs/PHASE_07.md). No live broker mutation adapter, production account writes, scheduler or deployment.
 
 ## Local development (Python 3.11)
 
@@ -15,6 +15,8 @@ python3.11 -m venv .venv
 ```
 
 In a separate terminal: `curl --fail http://127.0.0.1:8775/healthz`. Stop the server with Ctrl+C. The service template is not installed or enabled by these commands.
+
+For full regression testing, run inside the dashboard checkout so the original Trinity JS, ledger and auth source are available. In a separate checkout set `TRINITY_PARITY_SOURCE` and `TRINITY_LEDGER_SOURCE` to the corresponding reviewed source files (auth beside ledger). Skipped integration tests do not satisfy the release criteria.
 
 Private runtime directories are optional in this foundation. To initialize them explicitly, use an existing private parent directory and pass local account aliases:
 
