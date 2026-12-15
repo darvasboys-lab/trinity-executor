@@ -145,6 +145,234 @@ class TelegramSender:
             raise DeliveryUnknown('Telegram delivery unconfirmed') from None
 
 
+
+    def send_photo(self, chat, png_bytes, caption):
+        import httpx
+        if (not isinstance(chat,str) or not CHAT_ID.fullmatch(chat)
+                or not isinstance(png_bytes,bytes) or not png_bytes.startswith(b'\x89PNG\r\n\x1a\n')
+                or not isinstance(caption,str) or not 0<len(caption)<=1024):
+            raise DeliveryRejected('Invalid Telegram photo request')
+        try:
+            with httpx.Client(timeout=5,trust_env=False,follow_redirects=False,transport=self._transport) as client:
+                response=client.post('https://api.telegram.org/bot'+self._token+'/sendPhoto',
+                                     data={'chat_id':chat,'caption':caption},
+                                     files={'photo':('royal-gold.png',png_bytes,'image/png')})
+            data=response.json()
+            if response.status_code in (400,401,403,429) and data.get('ok') is False:
+                raise DeliveryRejected('Telegram rejected photo delivery')
+            expected_types=('group','supergroup') if chat.startswith('-') else ('private',)
+            if response.status_code!=200 or data.get('ok') is not True or str(data['result']['chat']['id'])!=chat or data['result']['chat']['type'] not in expected_types:
+                raise DeliveryUnknown('Telegram photo delivery unconfirmed')
+        except DeliveryRejected:
+            raise
+        except Exception:
+            raise DeliveryUnknown('Telegram photo delivery unconfirmed') from None
+
+
+# In-memory deterministic Royal Gold cards; no network or persistent images.
+def render_royal_gold(card):
+    from io import BytesIO
+    from PIL import Image, ImageDraw, ImageFont
+    bg='#0E1117'; surface='#161B26'; border='#2A3244'; gold='#D4AF37'
+    ink='#F5F1E6'; muted='#94A3B8'
+    colors={'green':'#16A34A','amber':'#D97706','red':'#DC2626','gold':'#C9A24B'}
+    image=Image.new('RGB',(1200,1080),bg); d=ImageDraw.Draw(image)
+    fonts={}
+    def font(size,bold=False):
+        key=(size,bold)
+        if key not in fonts:
+            suffix='-Bold' if bold else ''
+            for name in ('DejaVuSans'+suffix+'.ttf',
+                         '/usr/share/fonts/truetype/dejavu/DejaVuSans'+suffix+'.ttf',
+                         '/usr/share/fonts/truetype/liberation2/LiberationSans-'+('Bold' if bold else 'Regular')+'.ttf',
+                         '/usr/share/fonts/truetype/liberation/LiberationSans-'+('Bold' if bold else 'Regular')+'.ttf'):
+                try:fonts[key]=ImageFont.truetype(name,size);break
+                except OSError:pass
+            if key not in fonts:fonts[key]=ImageFont.load_default(size=size)
+        return fonts[key]
+    def fit(value,width,size=25,bold=False):
+        value=str(value)
+        for n in range(size,17,-1):
+            f=font(n,bold)
+            if d.textlength(value,font=f)<=width:return value,f
+        raise ValueError('Card field exceeds available width')
+    def draw(x,y,value,width,size=25,color=ink,bold=False):
+        value,f=fit(value,width,size,bold)
+        d.text((x,y),value,font=f,fill=color,anchor='lt')
+    def box(x,y,w,h,fill=surface,outline=border):
+        d.rounded_rectangle((x,y,x+w,y+h),radius=12,fill=fill,outline=outline,width=2)
+    def pill(x,y,value,color):
+        value,f=fit(value,260,23,True);w=int(d.textlength(value,font=f))+32
+        d.rounded_rectangle((x,y,x+w,y+40),radius=20,fill=colors[color])
+        d.text((x+16,y+9),value,font=f,fill='#FFFFFF',anchor='lt')
+    draw(42,38,'TRINITY EXECUTOR',760,24,gold,True)
+    if card['dry_run']:pill(964,32,'DRY RUN','amber')
+    draw(42,76,card['title'],1116,37,ink,True)
+    pill(42,124,card['user'].upper(),'gold')
+    draw(160,132,card['meta'],998,24,muted)
+    y=180
+    if card.get('banner'):
+        label,tone=card['banner'];box(42,y,1116,52,outline=colors[tone])
+        draw(58,y+14,label,1084,25,colors[tone],True);y+=64
+    for section in card['sections']:
+        kind=section[0]
+        if kind=='table':
+            _,heading,headers,widths,rows,empty=section
+            draw(42,y,heading,1116,26,gold,True);y+=35
+            if not rows:
+                box(42,y,1116,48);draw(58,y+12,empty,1084,23,muted);y+=56;continue
+            box(42,y,1116,36);x=54
+            for label,w in zip(headers,widths):
+                draw(x,y+8,label,w-12,19,muted,True);x+=w
+            y+=40
+            for cells,note in rows:
+                h=42+(28 if note else 0)
+                if y+h>1000:raise ValueError('Card table exceeds canvas')
+                box(42,y,1116,h);x=54
+                for cell,w in zip(cells,widths):
+                    value,tone=cell if isinstance(cell,tuple) else (cell,None)
+                    draw(x,y+10,value,w-12,23,colors.get(tone,ink),bool(tone));x+=w
+                if note:draw(54,y+39,note,1084,19,muted)
+                y+=h+4
+            y+=9
+        elif kind=='tiles':
+            _,heading,columns,tiles=section
+            if heading:draw(42,y,heading,1116,26,gold,True);y+=35
+            w=(1116-12*(columns-1))//columns
+            for start in range(0,len(tiles),columns):
+                row=tiles[start:start+columns];h=82 if columns==2 else 70
+                if y+h>1000:raise ValueError('Card tiles exceed canvas')
+                for i,(label,value,tone) in enumerate(row):
+                    x=42+i*(w+12);box(x,y,w,h)
+                    draw(x+14,y+10,label,w-28,20,muted)
+                    draw(x+14,y+38,value,w-28,26,colors.get(tone,ink),True)
+                y+=h+8
+            y+=6
+        elif kind=='note':
+            _,label,value=section
+            draw(42,y,label,1116,23,gold,True);y+=30
+            words=str(value).split();line=''
+            for word in words:
+                test=(line+' '+word).strip()
+                if d.textlength(test,font=font(22))>1100 and line:
+                    draw(42,y,line,1116,22,muted);y+=28;line=word
+                else:line=test
+            if line:draw(42,y,line,1116,22,muted);y+=28
+            y+=7
+        else:raise ValueError('Unknown card section')
+    if y+54>1060:raise ValueError('Card exceeds canvas')
+    d.line((42,y+2,1158,y+2),fill=border,width=2)
+    draw(42,y+13,card['footer'],1116,20,muted)
+    height=max(760,min(1080,y+64))
+    image=image.crop((0,0,1200,height))
+    ImageDraw.Draw(image).rounded_rectangle((20,20,1180,height-20),radius=20,outline='#C9A24B',width=2)
+    out=BytesIO();image.save(out,format='PNG',compress_level=1)
+    return out.getvalue()
+
+
+def _card_base(title,user,now,dry_run,*,product='CNC',footer='Trinity Momentum V2.0 · Verify current broker status.'):
+    return dict(title=title,user=user,dry_run=dry_run,
+                meta=now.astimezone(IST).strftime('%d %b %Y · %H:%M:%S IST')+' · '+str(product),
+                sections=[],footer=footer)
+
+
+def _caption(user,dry_run,label,details):
+    return ('[DRY RUN] ' if dry_run else '')+label+' ('+user.capitalize()+') · '+details
+
+
+def _ticket_card(plan,now,dry_run):
+    from html import unescape
+    from .tickets import paise
+    m=Operations._money
+    c=_card_base('15:10 TICKET PREVIEW',plan['user'],now,dry_run,product=plan.get('product','CNC'),
+                 footer=str(plan['mode'])+' · Review preview only; no order submitted by this message.')
+    adjusted=plan.get('adjustedSymbols',[])
+    if adjusted:c['sections'].append(('note','Adjusted-price advisory',', '.join(adjusted)+' · Verified feed accepted'))
+    rows=[]
+    for r in plan.get('recommendations',[]):
+        cmp='₹'+str(r['reference_cmp']) if r.get('reference_cmp') is not None else 'Not observed'
+        budget=m(r.get('effective_allocation_paise',r.get('intended_allocation_paise')))
+        rows.append(([r['symbol'],r['sector'],cmp,budget,str(r['quantity'])],r.get('reason') if not r['quantity'] else None))
+    c['sections'].append(('table','Three Gems / BUY Recommendations',
+                          ['Symbol','Sector','Live CMP','Budget','Qty'],[238,270,204,238,142],rows,'No recommendations observed'))
+    rows=[]
+    for t in plan['tickets']:
+        est=m(t['quantity']*paise(t['limit_price'])+t.get('fee_reserve_paise',0)) if t['side']=='BUY' and t.get('limit_price') else '—'
+        rows.append(([(t['side'],'green' if t['side']=='BUY' else 'red'),str(t['symbol'])+' × '+str(t['quantity']),
+                      unescape(Operations._order_type(t)),(t['state'],'green' if t['state']=='APPROVED' else 'amber'),est],None))
+    c['sections'].append(('table','Tickets',['Side','Symbol × Qty','Order terms','State','Est. cost'],
+                          [104,235,310,206,237],rows,'No eligible BUY or SELL tickets today'))
+    c['sections'].append(('tiles','Cash overview',4,[
+        ('Configured Allocation',m(plan.get('allocated_capital_paise')),None),
+        ('Verified Dhan CNC Cash',m(plan.get('broker_cash_cap_paise')),None),
+        ('Eligible Buy Cash',m(plan.get('eligible_buy_cash_paise')),'green'),
+        ('Reserved',m(plan.get('reserved_buy_paise')),None)]))
+    caption=_caption(plan['user'],dry_run,'15:10 Preview',f"{len(plan['tickets'])} tickets · Eligible {m(plan.get('eligible_buy_cash_paise'))} · {plan['mode']}")
+    return c,caption
+
+
+def _health_card(user,now,dry_run,evidence,summary,matched,route_ok,ready,recovered,portal_note,mode,product):
+    from html import unescape
+    expiry=summary['expiry_time'];expiry_label='Unknown'
+    if expiry:expiry_label=datetime.fromisoformat(expiry).astimezone(IST).strftime('%d %b %Y %H:%M IST')
+    result='AUTO-RECOVERED' if recovered else 'VERIFIED CHECKS' if ready else (
+        'RENEWAL PENDING · NEXT DAY CLOSED' if 'RENEWAL PENDING' in summary['readiness'] else 'REVIEW REQUIRED')
+    c=_card_base('DHAN TOKEN RECOVERY VERIFIED' if recovered else '05:00 PM DHAN HEALTH CHECK',user,now,dry_run,product=product)
+    c['banner']=(result,'green' if ready else 'amber' if 'PENDING' in result else 'red')
+    def status(ok,yes='Verified',no='Not verified'):return (yes,'green') if ok else (no,'amber')
+    auth=status(summary['authentication'],no='Review required')
+    renewal=status(summary['token_renewed'] or recovered,'AUTO-RECOVERED' if recovered else 'Verified')
+    identity=(unescape(Operations._mask(evidence.get('client_id')))+' · '+('Verified' if matched else 'Not verified'),'green' if matched else 'red')
+    route=(str(summary['observed_egress'] or 'Not observed')+' · '+('Matched' if route_ok else 'Not verified'),'green' if route_ok else 'red')
+    funds='₹'+str((evidence.get('funds') or {}).get('available_trading_balance','not observed')) if matched else 'Unknown'
+    master=status(summary['master_ok'],'Updated')
+    through=summary['expiry_through_next_session']
+    c['sections'].append(('tiles','Connection & readiness',2,[
+        ('Dhan Auth',*auth),('TOTP Token Renewal',*renewal),('Account Identity',*identity),('Static Egress IP',*route),
+        ('Token Expiration · '+('Valid past 15:35 IST' if through else 'Not verified'),expiry_label,'green' if through else 'amber'),
+        ('Scrip Master',*master),('Broker Funds · not eligible CNC cash',funds,None),('Trading Mode',mode+' · '+product,None)]))
+    c['sections'].append(('note','Portal IP whitelist',portal_note))
+    return c,_caption(user,dry_run,'17:00 Dhan Health',result+' · Token valid till '+expiry_label)
+
+
+def _closing_card(plan,now,dry_run,obs):
+    m=Operations._money
+    c=_card_base('15:30 CLOSING REPORT',plan['user'],now,dry_run)
+    rows=[]
+    for r in plan.get('orders',[]):
+        rows.append(([(r['side'],'green' if r['side']=='BUY' else 'red'),r['symbol'],f"{r['filled']}/{r['quantity']}",r['state'],r['cancel_state']],None))
+    c['sections'].append(('table','Orders',['Side','Symbol','Filled / Qty','State','Cancel State'],[130,245,200,245,272],rows,'No recorded orders'))
+    a=plan.get('accounting');cash=m((obs.get('funds') or {}).get('eligible_strategy_cash_paise'))
+    c['sections'].append(('tiles','Ledger summary',3,[
+        ('Ledger Sync',f"Pending: {a['pending_count']}" if a else 'Not observed','amber' if a and a['pending_count'] else None),
+        ('Provisional Charges',(', '.join(a.get('provisional_fee_symbols',[])) or 'None') if a else 'Not observed',None),
+        ('Eligible Strategy Cash',cash,None)]))
+    holdings=obs.get('holdings')
+    c['sections'].append(('note','Active Holdings',(' · '.join(f"{h['symbol']} × {h['quantity']}" for h in holdings) or 'None') if holdings is not None else 'Not observed'))
+    return c,_caption(plan['user'],dry_run,'15:30 Closing',f"{len(rows)} orders · Cash {cash}")
+
+
+def _order_card(r,execution,now,dry_run):
+    from html import unescape
+    m=Operations._money;value=execution['trade_value_paise']
+    price=Decimal(value)/Decimal(r['quantity'])/100
+    closed=(r['side']=='SELL' and execution.get('position_closed') is True and execution.get('open_quantity')==0
+            and type(execution.get('gross_realized_paise')) is int and execution.get('entry_price') is not None)
+    c=_card_base('POSITION CLOSED' if closed else 'ORDER EXECUTED',r['user'],now,dry_run,product=r.get('product','CNC'))
+    c['banner']=(str(r['symbol'])+(' · '+str(r.get('exit_reason') or 'Verified exit') if closed else ''),'gold' if closed else 'green')
+    tiles=[('Side',r['side'],'green' if r['side']=='BUY' else 'red'),('Product',r.get('product','CNC'),None),
+           ('Filled Qty',f"{r['filled']}/{r['quantity']}",'green'),('Execution Price',f'₹{price:,.2f}',None),
+           ('Trade Value',m(value),None),('Account',unescape(Operations._mask(r.get('client_id'))),None)]
+    if closed:
+        pnl=execution['gross_realized_paise']
+        tiles.extend([('Entry Price','₹'+str(execution['entry_price']),None),
+                      ('Gross Realized P&L',Operations._signed_money(pnl),'green' if pnl>=0 else 'red')])
+    elif r['side']=='BUY':tiles.append(('Limit Price','₹'+str(r['limit_price']),None))
+    else:c['footer']='Position closure awaits actual ledger verification.'
+    c['sections'].append(('tiles','Verified receipt',2,tiles))
+    return c,_caption(r['user'],dry_run,'Position Closed' if closed else 'Order Executed',f"{r['side']} {r['symbol']} × {r['filled']} · {m(value)}")
+
+
 class Operations:
     """Small per-account job/delivery records, no runner or broker mutation."""
     def __init__(self, store):
@@ -239,7 +467,7 @@ class Operations:
         data['telegram']['deliveries']=data['telegram']['deliveries'][:20]
         return data
 
-    def deliver(self,key,text,now,*,resolve,send,refresh_failed=False,html=False):
+    def deliver(self,key,text,now,*,resolve,send,refresh_failed=False,html=False,card=None):
         """Stable notification key, private pairing and no database lock during HTTP.
 
         Definite rejection may retry; ambiguous send or crash remains UNKNOWN.
@@ -248,6 +476,7 @@ class Operations:
         if not re.fullmatch(r'[A-Za-z0-9:_.-]{1,160}',key) or not isinstance(text,str) or not 0<len(text)<=4000:
             raise ValueError('Invalid notification')
         at=stamp(now);text=text if html else escape(text);body=json.dumps({'text':text,'html':True},sort_keys=True)
+        original_text=text
         pairing_error=False
         try:chat=resolve(self.user)
         except (OSError,ValueError,sqlite3.Error):chat=None;pairing_error=True
@@ -280,7 +509,26 @@ class Operations:
         try:
             # Recheck pairing just before the network call.
             if resolve(self.user)!=chat:state='PAIRING_CHANGED'
-            else:send(chat,text);state='SENT'
+            elif card is None or not callable(getattr(send,'send_photo',None)):
+                send(chat,text);state='SENT'
+            else:
+                photo=getattr(send,'send_photo',None)
+                sent_photo=False
+                if card is not None and callable(photo) and text==original_text:
+                    try:
+                        spec,caption=card();png=render_royal_gold(spec)
+                    except Exception:
+                        png=None  # local render failure: safe text fallback
+                    if png is not None:
+                        if resolve(self.user)!=chat:raise DeliveryUnknown('Pairing changed before photo')
+                        try:
+                            photo(chat,png,caption);sent_photo=True
+                        except DeliveryRejected:
+                            pass  # definite non-delivery only; ambiguous outcomes never retry
+                if not sent_photo:
+                    if resolve(self.user)!=chat:state='PAIRING_CHANGED'
+                    else:send(chat,text);state='SENT'
+                else:state='SENT'
         except DeliveryRejected:state='FAILED'
         except Exception:state='UNKNOWN'
         with self.store._connection() as db:
@@ -363,7 +611,7 @@ class Operations:
         lines.append(f"⚙️ Mode: {mode} · 🕒 Preview Generated: {at.strftime('%H:%M:%S')} IST")
         lines.append('TEST Mode — no approval or order sent to Dhan.' if dry_run else 'Review current version in Royal Gold. No order submitted by this message.')
         batch=sha256(json.dumps({'mode':plan['mode'],'adjustedSymbols':adjusted,'recommendations':recommendations,'allocation':plan.get('allocated_capital_paise'),'eligible_cash':plan.get('eligible_buy_cash_paise'),'broker_cash':plan.get('broker_cash_cap_paise'),'ledger_cash':plan.get('strategy_ledger_cash_paise'),'proposed_allocation':plan.get('proposed_allocation_paise'),'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','reference_cmp','order_type','state')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
-        return self.deliver(('dry:' if dry_run else '')+'ticket:'+plan['trade_date']+':'+batch,'\n'.join(lines),now,resolve=resolve,send=send,html=True)
+        return self.deliver(('dry:' if dry_run else '')+'ticket:'+plan['trade_date']+':'+batch,'\n'.join(lines),now,resolve=resolve,send=send,html=True,card=lambda:_ticket_card(plan,now,dry_run))
 
     def reapproval_message(self,old,new,now,*,resolve,send,dry_run=False):
         if old['user']!=self.user or new['user']!=self.user or old['side']!='BUY' or new['side']!='BUY' or old['symbol']!=new['symbol']:
@@ -403,7 +651,7 @@ class Operations:
             except (ValueError,TypeError):pass
         lines.append(f"📩 Source: Trinity Momentum V2.0 | 🟢 Mode: {mode} ({user}) | 🕒 {label} At: {at.strftime('%H:%M:%S')} IST")
         key=('dry:' if dry_run else '')+'order:'+r['version']+':'+status+(':closed' if status=='FILLED' and execution.get('position_closed') is True and execution.get('open_quantity')==0 else '')
-        return self.deliver(key,'\n'.join(lines),now,resolve=resolve,send=send,html=True)
+        return self.deliver(key,'\n'.join(lines),now,resolve=resolve,send=send,html=True,card=(lambda:_order_card(r,execution,now,dry_run)) if status=='FILLED' else None)
 
     def order_notices(self,journal,now,*,resolve,send,dry_run=False,portfolio=None):
         for r in journal.orders():
@@ -440,7 +688,7 @@ class Operations:
         obs=self.view(now).get('observation') or {}
         lines.append('💵 Eligible Strategy Cash: '+self._money((obs.get('funds') or {}).get('eligible_strategy_cash_paise')))
         lines.append('Active Holdings: '+(escape(', '.join(f"{h['symbol']} × {h['quantity']}" for h in obs['holdings'])) if obs.get('holdings') is not None else 'Not observed'))
-        return self.deliver(('dry:' if dry_run else '')+'close:'+plan['trade_date'],'\n'.join(lines),now,resolve=resolve,send=send,html=True)
+        return self.deliver(('dry:' if dry_run else '')+'close:'+plan['trade_date'],'\n'.join(lines),now,resolve=resolve,send=send,html=True,card=lambda:_closing_card(plan,now,dry_run,obs))
 
     def health_message(self,now,*,evidence,sessions,master_ok,resolve=None,send=None,dry_run=False):
         at=now.astimezone(IST);day=at.date().isoformat();next_day=min((d for d in sessions if d>day),default=None)
@@ -452,20 +700,23 @@ class Operations:
         except (TypeError,ValueError):pass
         matched=evidence.get('funds_identity_verified') is True
         route_ok=bool(evidence.get('observed_egress') and evidence.get('observed_egress')==evidence.get('intended_egress') and not evidence.get('egress_warning'))
-        verified_checks=bool(evidence.get('connected') is True and matched and route_ok and evidence.get('broker_ip_registration_verified') is True and master_ok)
+        portal=evidence.get('broker_ip_registration_verified')
+        portal_note='Verified' if portal is True else 'Mismatch' if portal is False else 'Manual check in Dhan portal'
+        verified_checks=bool(evidence.get('connected') is True and matched and route_ok and master_ok and portal is not False)
         ready=verified_checks and through
         closed=bool(next_day and next_day>(at.date()+timedelta(days=1)).isoformat())
         readiness='✅ VERIFIED CHECKS' if ready else ('⏳ RENEWAL PENDING (NEXT DAY MARKET CLOSED)' if closed and not through and verified_checks else '⚠️ REVIEW REQUIRED')
         prior=self.view(now).get('health') or {};authentication=True if evidence.get('connected') is True or evidence.get('token_issued') is True else False
         recovery_id=prior.get('recovery_id') or (sha256(stamp(now).encode()).hexdigest()[:24] if not authentication else None)
         recovered=bool(recovery_id and ready)
-        summary=dict(authentication=authentication,token_renewed=evidence.get('token_issued') is True,identity=matched,observed_egress=evidence.get('observed_egress'),route_mode=evidence.get('route_mode'),expiry_time=expiry,expiry_through_next_session=through,master_ok=bool(master_ok),readiness=readiness,recovery_id=recovery_id,recovery_pending=bool(recovery_id))
+        summary=dict(authentication=authentication,token_renewed=evidence.get('token_issued') is True,identity=matched,observed_egress=evidence.get('observed_egress'),route_mode=evidence.get('route_mode'),expiry_time=expiry,expiry_through_next_session=through,master_ok=bool(master_ok),broker_ip_registration_verified=portal,readiness=readiness,recovery_id=recovery_id,recovery_pending=bool(recovery_id))
         self._record('health','health',summary,'RECORDED',now)
         title='🟢 <b>TRINITY EXECUTOR — DHAN TOKEN RECOVERY VERIFIED</b>' if recovered else '🕔 <b>TRINITY EXECUTOR — 05:00 PM DHAN HEALTH CHECK</b>'
-        lines=[self._header(title,dry_run),f"🤖 Account: <b>{escape(self.user.capitalize())}</b> | 🕒 {at.strftime('%d %b %Y, %H:%M:%S')} IST",'🔑 Dhan authentication: '+('Verified' if authentication else 'Review required'), '🔄 Token renewal: '+('AUTO-RECOVERED' if recovered else 'Verified' if summary['token_renewed'] else 'Not verified'), '💳 Dhan account identity: '+self._mask(evidence.get('client_id'))+' · '+('Verified' if matched else 'Not verified'), '🌐 Static egress IP: '+escape(str(summary['observed_egress'] or 'Not observed')), '⏳ Token expiration: '+escape(str(expiry or 'Unknown'))+' · Through next session 15:35 IST: '+('Verified' if through else 'Not verified'), '💰 Broker funds: '+(('Available trading balance ₹'+escape(str((evidence.get('funds') or {}).get('available_trading_balance','not observed')))+' (not eligible CNC cash)') if matched else 'Unknown'), '📚 Scrip master: '+('Updated' if master_ok else 'Not verified'), '⚙️ Trading mode: '+escape(self.store.settings()['mode'])+' · '+escape(self.store.product_mode()), '🚦 Next trading session readiness: '+('READY' if recovered else readiness), '📊 <b>Overall result: '+('RECOVERED — NO ACTION REQUIRED' if recovered else 'VERIFIED CHECKS' if ready else 'REVIEW REQUIRED')+'</b>']
+        lines=[self._header(title,dry_run),f"🤖 Account: <b>{escape(self.user.capitalize())}</b> | 🕒 {at.strftime('%d %b %Y, %H:%M:%S')} IST",'🔑 Dhan authentication: '+('Verified' if authentication else 'Review required'), '🔄 Token renewal: '+('AUTO-RECOVERED' if recovered else 'Verified' if summary['token_renewed'] else 'Not verified'), '💳 Dhan account identity: '+self._mask(evidence.get('client_id'))+' · '+('Verified' if matched else 'Not verified'), '🌐 Static egress IP: '+escape(str(summary['observed_egress'] or 'Not observed')), '⏳ Token expiration: '+escape(str(expiry or 'Unknown'))+' · Through next session 15:35 IST: '+('Verified' if through else 'Not verified'), '💰 Broker funds: '+(('Available trading balance ₹'+escape(str((evidence.get('funds') or {}).get('available_trading_balance','not observed')))+' (not eligible CNC cash)') if matched else 'Unknown'), '📚 Scrip master: '+('Updated' if master_ok else 'Not verified'), '⚙️ Trading mode: '+escape(self.store.settings()['mode'])+' · '+escape(self.store.product_mode()), 'Portal IP whitelist: '+portal_note, '🚦 Next trading session readiness: '+('READY' if recovered else readiness), '📊 <b>Overall result: '+('RECOVERED — NO ACTION REQUIRED' if recovered else 'VERIFIED CHECKS' if ready else 'REVIEW REQUIRED')+'</b>']
         if send is not None:
             key=('dry:' if dry_run else '')+('health:recovery:'+recovery_id if recovered else 'health:'+day)
-            delivered=self.deliver(key,'\n'.join(lines),now,resolve=resolve,send=send,html=True)
+            delivered=self.deliver(key,'\n'.join(lines),now,resolve=resolve,send=send,html=True,
+                card=lambda:_health_card(self.user,now,dry_run,evidence,summary,matched,route_ok,ready,recovered,portal_note,self.store.settings()['mode'],self.store.product_mode()))
             if recovered and delivered:
                 summary.update(recovery_id=None,recovery_pending=False);self._record('health','health',summary,'RECORDED',now)
         return summary

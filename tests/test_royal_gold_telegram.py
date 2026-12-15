@@ -1,0 +1,123 @@
+"""Royal Gold Telegram cards and definite-rejection fallback."""
+from datetime import datetime
+from io import BytesIO
+import json
+import httpx
+import pytest
+from PIL import Image
+from executor import jobs
+from executor.account_store import AccountStore
+from executor.paths import initialize
+from executor.tickets import IST
+
+NOW=datetime(2026,12,15,15,10,tzinfo=IST)
+DAY='2026-12-15'
+SESSIONS={DAY,'2026-12-16'}
+
+@pytest.fixture
+def ops(tmp_path):
+    root=tmp_path/'executor';initialize(root,('udit','aman'))
+    return jobs.Operations(AccountStore(root,'udit'))
+
+def plan():
+    return dict(user='udit',trade_date=DAY,mode='Manual Approval',product='CNC',
+                adjustedSymbols=['INDPRUD'],recommendations=[
+                    dict(symbol='GEM1',sector='Auto',reference_cmp='100',intended_allocation_paise=100000,
+                         quantity=0,reason='Awaiting actual portfolio funding')],
+                tickets=[dict(side='BUY',symbol='GEM2',quantity=2,limit_price='102.00',state='APPROVED')],
+                allocated_capital_paise=100000,broker_cash_cap_paise=100000,
+                eligible_buy_cash_paise=100000,reserved_buy_paise=20400)
+
+def evidence():
+    return dict(connected=True,token_issued=True,client_id='1231536',
+                funds_identity_verified=True,observed_egress='34.180.32.26',intended_egress='34.180.32.26',
+                expiry_time='2026-12-16T18:00:00+05:30',broker_ip_registration_verified=None,
+                funds={'available_trading_balance':12345})
+
+def order(state='FILLED'):
+    return dict(user='udit',state=state,symbol='GEM2',mode='Manual Approval',side='BUY',product='CNC',
+                quantity=2,filled=2,limit_price='102.00',client_id='1231536',version='v1')
+
+class Capture:
+    def __init__(self,exc=None):self.calls=[];self.exc=exc
+    def __call__(self,chat,text):self.calls.append(('text',chat,text))
+    def send_photo(self,chat,png,caption):
+        self.calls.append(('photo',chat,png,caption))
+        if self.exc:raise self.exc('fixture')
+
+def assert_png(call,dry):
+    kind,chat,png,caption=call
+    assert kind=='photo' and chat=='101' and png.startswith(b'\x89PNG\r\n\x1a\n')
+    with Image.open(BytesIO(png)) as image:
+        assert image.format=='PNG' and image.width==1200 and 760<=image.height<=1080
+        image.verify()
+    assert ('[DRY RUN]' in caption)==dry and '\n' not in caption
+
+@pytest.mark.parametrize('dry',[False,True])
+def test_four_cards_and_dedup(ops,dry):
+    send=Capture();resolve=lambda u:'101';kw=dict(resolve=resolve,send=send,dry_run=dry)
+    assert ops.ticket_message(plan(),NOW,**kw)
+    assert ops.ticket_message(plan(),NOW,**kw)
+    summary=ops.health_message(NOW,evidence=evidence(),sessions=SESSIONS,master_ok=True,**kw)
+    assert 'VERIFIED CHECKS' in summary['readiness']
+    assert ops.closing_message(dict(plan(),orders=[],accounting={'pending_count':0}),NOW,**kw)
+    assert ops.order_message(order(),NOW,execution={'filled':2,'trade_value_paise':20000},**kw)
+    assert len(send.calls)==4
+    for call in send.calls:assert_png(call,dry)
+    with ops.store._connection() as db:
+        rows=db.execute("SELECT typeof(body),body,state FROM job_runs WHERE kind='delivery'").fetchall()
+    assert len(rows)==4
+    for kind,body,state in rows:
+        assert kind=='text' and state=='SENT' and set(json.loads(body))=={'text','html'}
+        assert 'iVBOR' not in body
+
+@pytest.mark.parametrize('changes,master,expected',[
+    ({},True,True),({'broker_ip_registration_verified':True},True,True),
+    ({'broker_ip_registration_verified':False},True,False),({'connected':False},True,False),
+    ({'funds_identity_verified':False},True,False),({'observed_egress':'1.2.3.4'},True,False),
+    ({'egress_warning':'mismatch'},True,False),({},False,False),
+    ({'expiry_time':'2026-12-16T14:00:00+05:30'},True,False)])
+def test_health_readiness(ops,changes,master,expected):
+    send=Capture();ev=dict(evidence(),**changes)
+    summary=ops.health_message(NOW,evidence=ev,sessions=SESSIONS,master_ok=master,
+                               resolve=lambda u:'101',send=lambda c,t:send(c,t))
+    assert ('VERIFIED CHECKS' in summary['readiness'])==expected
+    assert ('REVIEW REQUIRED' in summary['readiness'])!=expected
+    portal=ev['broker_ip_registration_verified']
+    note='Verified' if portal is True else 'Mismatch' if portal is False else 'Manual check in Dhan portal'
+    assert 'Portal IP whitelist: '+note in send.calls[0][2]
+
+@pytest.mark.parametrize('failure',['render','reject','unknown'])
+def test_fallback_and_uncertain_delivery(ops,monkeypatch,failure):
+    send=Capture(jobs.DeliveryRejected if failure=='reject' else jobs.DeliveryUnknown if failure=='unknown' else None)
+    if failure=='render':
+        def fail(spec):raise ValueError('fixture render')
+        monkeypatch.setattr(jobs,'render_royal_gold',fail)
+    kw=dict(resolve=lambda u:'101',send=send)
+    assert ops.ticket_message(plan(),NOW,**kw)==(failure!='unknown')
+    expected=['text'] if failure=='render' else ['photo','text'] if failure=='reject' else ['photo']
+    assert [x[0] for x in send.calls]==expected
+    assert ops.ticket_message(plan(),NOW,**kw)==(failure!='unknown')
+    assert [x[0] for x in send.calls]==expected
+    assert ops.view(NOW)['telegram']['deliveries'][0]['state']==('UNKNOWN' if failure=='unknown' else 'SENT')
+
+@pytest.mark.parametrize('state',['ACK','REJECTED','UNKNOWN'])
+def test_nonfill_remains_text(ops,state):
+    send=Capture()
+    assert ops.order_message(order(state),NOW,resolve=lambda u:'101',send=send)
+    assert [x[0] for x in send.calls]==['text']
+
+def test_photo_transport_contract():
+    png=jobs.render_royal_gold(jobs._ticket_card(plan(),NOW,True)[0]);calls=[]
+    def ok(req):
+        calls.append(req)
+        assert req.url.path.endswith('/sendPhoto') and req.method=='POST'
+        assert b'image/png' in req.content and b'royal-gold.png' in req.content and png in req.content
+        assert b'caption' in req.content and b'chat_id' in req.content
+        return httpx.Response(200,json={'ok':True,'result':{'chat':{'id':101,'type':'private'}}})
+    jobs.TelegramSender('123:fixture',httpx.MockTransport(ok)).send_photo('101',png,'fixture')
+    assert len(calls)==1
+    with pytest.raises(jobs.DeliveryRejected):
+        jobs.TelegramSender('123:fixture',httpx.MockTransport(lambda r:httpx.Response(400,json={'ok':False}))).send_photo('101',png,'fixture')
+    with pytest.raises(jobs.DeliveryUnknown):
+        jobs.TelegramSender('123:fixture',httpx.MockTransport(lambda r:httpx.Response(200,json={'ok':True,'result':{'chat':{'id':202,'type':'private'}}}))).send_photo('101',png,'fixture')
