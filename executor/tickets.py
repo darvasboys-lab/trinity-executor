@@ -1,7 +1,7 @@
 """Phase 05 offline sizing core: no broker calls, approval writes or order sends."""
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from hashlib import sha256
 import json
 from zoneinfo import ZoneInfo
@@ -21,6 +21,7 @@ class Quote:
     trade_at: datetime | None
     received_at: datetime
     upper_circuit: str | None = None
+    reference_at: datetime | None = None  # Trinity provider/bar time; never exchange trade time
 
 
 def paise(value):
@@ -43,7 +44,24 @@ def aware(value):
     return isinstance(value,datetime) and value.tzinfo is not None and value.utcoffset() is not None
 
 
+TRINITY_PRICE_SOURCES = ('Trinity:Yahoo Finance','Trinity:Google Finance')
+
+
 def verified_price(instrument, quote, now, max_age_seconds):
+    if quote is not None and quote.source in TRINITY_PRICE_SOURCES:
+        if (quote.segment!='NSE_EQ' or instrument.exchange_segment!='NSE_EQ'
+                or quote.security_id!=instrument.security_id or quote.trade_at is not None
+                or not aware(quote.reference_at) or not aware(quote.received_at) or not aware(now)):
+            raise ValueError('Invalid Trinity reference evidence')
+        at=now.astimezone(IST);ref=quote.reference_at.astimezone(IST);received=quote.received_at.astimezone(IST)
+        cap=min(5,max_age_seconds)
+        if (ref.date()!=at.date() or not time(9,15)<=ref.time()<time(15,30)
+                or not time(9,15)<=at.time()<time(15,30)
+                or ref>received or received>at
+                or not 0<=(at-ref).total_seconds()<=cap
+                or not 0<=(at-received).total_seconds()<=cap):
+            raise ValueError('Stale or wrong-session Trinity reference')
+        return Decimal(paise(quote.price))/100
     if (quote is None or quote.source!='Dhan' or quote.segment!='NSE_EQ'
             or instrument.exchange_segment!='NSE_EQ' or quote.security_id!=instrument.security_id
             or not aware(quote.trade_at) or not aware(quote.received_at)):
@@ -106,7 +124,10 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
             inst=instruments[s]
             if inst.symbol!=s:
                 raise ValueError('Instrument mismatch')
-            prices[s]=verified_price(inst,quotes.get(s),now,max_quote_age_seconds)
+            q=quotes.get(s)
+            if product=='MTF' and q is not None and q.source in TRINITY_PRICE_SOURCES:
+                raise ValueError('Trinity reference pricing is CNC only')
+            prices[s]=verified_price(inst,q,now,max_quote_age_seconds)
         except (KeyError,ValueError,TypeError,InvalidOperation):
             q=(indicative_quotes or {}).get(s)
             reasons[s]=(f"Indicative only: ₹{q['price']} · {q['source']} · {q['quoteAt']}; not executable" if q else 'Verified executable quote/instrument unavailable')
@@ -129,6 +150,9 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
                     order_type='LIMIT' if side=='BUY' else 'MARKET',reference_cmp=format(prices[item['symbol']],'f'),
                     exit_reason=item.get('reason') if side=='SELL' else None,
                     mode=mode,ledger_revision=plan['ledger_revision'])
+        q=quotes[item['symbol']]
+        if q.source in TRINITY_PRICE_SOURCES:
+            result.update(quote_source=q.source,quote_reference_at=q.reference_at.isoformat(),quote_received_at=q.received_at.isoformat(),quote_time_kind='provider_reference_not_exchange_trade')
         return {**result,'version':ticket_version(result)}
 
     def limit_for(s,side):
@@ -502,8 +526,8 @@ def prepare_dhan_current(journal, active_app, accounts, *, master, eligibility,
 def fetch_trinity_indicative_quotes(symbols, *, clock, transport=None):
     """Consume the existing local Trinity quote service, never Dhan market data.
 
-    Yahoo/Google quotes remain indicative; never convert them to executable Quote
-    objects, fabricate exchange trade time, or pass them to the order adapter.
+    Preserve source and original reference/receipt times. A separate CNC
+    contract decides whether a reference is sufficiently fresh for pricing.
     The loopback endpoint accepts at most four symbols per request.
     """
     import re
@@ -536,7 +560,7 @@ def fetch_trinity_indicative_quotes(symbols, *, clock, transport=None):
                         if body['marketOpen']:
                             if quoted.astimezone(IST).date()!=now.astimezone(IST).date() or not -5<=age<=180:continue
                         elif not -5<=age<=7*86400:continue
-                        out[s]={'price':format(price,'f'),'source':q['source'],'quoteAt':quoted.isoformat(),'receivedAt':received.isoformat(),'indicative':True}
+                        out[s]={'price':format(price,'f'),'source':q['source'],'quoteAt':quoted.isoformat(),'receivedAt':received.isoformat(),'indicative':True,'market_open':body['marketOpen']}
                     except (KeyError,TypeError,ValueError,InvalidOperation):
                         continue
             except (httpx.HTTPError,ValueError,TypeError):
@@ -544,27 +568,53 @@ def fetch_trinity_indicative_quotes(symbols, *, clock, transport=None):
     return out
 
 
+def collect_trinity_inputs(plan, *, master, eligible, fee_reserve, clock, quote_fetch=None):
+    """CNC price references from the fixed existing loopback service only.
+
+    The provider's bar/reference time is deliberately not a Dhan/exchange
+    last-trade timestamp. Both provider and original receipt times must be
+    within five seconds. Re-reading a cache never refreshes either timestamp.
+    Yahoo float representation noise is normalized to paise, not arbitrary
+    off-paise prices. No inference of circuit limits from a reference.
+    """
+    from .instruments import resolve
+    fetch=quote_fetch or fetch_trinity_indicative_quotes
+    instruments={}
+    for item in [*plan['holdings'],*plan['buy_candidates']]:
+        symbol=item['symbol']
+        try:instruments[symbol]=resolve(master,symbol)
+        except ValueError:continue
+    indicative=fetch(list(instruments),clock=clock) if instruments else {}
+    now=clock();quotes={}
+    for symbol,inst in instruments.items():
+        q=indicative.get(symbol)
+        if not isinstance(q,dict) or q.get('market_open') is not True:continue
+        try:
+            source='Trinity:'+q['source']
+            if source not in TRINITY_PRICE_SOURCES:continue
+            raw=Decimal(str(q['price']))
+            if not raw.is_finite() or raw<=0:continue
+            price=raw.quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
+            if abs(raw-price)>Decimal('.001'):continue
+            quote=Quote(inst.security_id,'NSE_EQ',source,format(price,'f'),None,
+                        datetime.fromisoformat(q['receivedAt']),
+                        reference_at=datetime.fromisoformat(q['quoteAt']))
+            verified_price(inst,quote,now,5)
+            quotes[symbol]=quote
+        except (KeyError,TypeError,ValueError,InvalidOperation):
+            continue
+    return dict(**eligible,instruments=instruments,quotes=quotes,indicative_quotes=indicative,
+                fee_reserve=fee_reserve,observed_at=now,max_quote_age_seconds=5)
+
+
 def prepare_trinity_current(journal, active_app, accounts, *, master, eligibility,
                             fee_reserve, clock, reader_factory=None, quote_fetch=None):
-    """Production preview uses only existing Trinity indicative quotes.
-    
-    Broker reader is used solely for identity, cash, and ownership evidence.
-    Until an executable-price contract is reviewed, no order ticket can be
-    priced using this source. An unfunded empty portfolio is normal.
-    """
+    """Read-only preparation; live submission remains separately hard-locked."""
     from .dhan import reader_for_account
-    from .instruments import resolve
     factory=reader_factory or reader_for_account
-    fetch=quote_fetch or fetch_trinity_indicative_quotes
     def collect(user,plan):
         reader=factory(journal.store)
         eligible=dict(eligibility(user,plan,reader))
-        instruments={}
-        for item in [*plan['holdings'],*plan['buy_candidates']]:
-            symbol=item['symbol']
-            try:instruments[symbol]=resolve(master,symbol)
-            except ValueError:continue
-        indicative=fetch(list(instruments),clock=clock) if instruments else {}
-        return dict(**eligible,instruments=instruments,quotes={},indicative_quotes=indicative,
-                    fee_reserve=fee_reserve,observed_at=clock(),max_quote_age_seconds=5)
+        return collect_trinity_inputs(plan,master=master,eligible=eligible,
+                    fee_reserve=fee_reserve,clock=clock,quote_fetch=quote_fetch)
     return prepare_current(journal,active_app,accounts,collect_inputs=collect,clock=clock)

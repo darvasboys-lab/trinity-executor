@@ -1,0 +1,7 @@
+# Phase 12 — locked CNC readiness
+
+The runtime continues to hard-lock CNC and MTF (`LIVE_CNC_RELEASE = None`, `LIVE_MTF_RELEASE = None`). No authorization marker or fixture enables a real broker mutation. SHA-1 and SHA-256 release markers are accepted syntactically; exact route/account/release checks are unchanged.
+
+Both production prepare and future authorized CNC execution use the existing fixed loopback Trinity quote endpoint, not the paid Dhan quote endpoint. Yahoo/Google provider timestamps are reference/bar timestamps, not exchange last-trade timestamps. The adapter does not relabel them. Both original reference and receipt timestamps must be within five seconds, with the same IST regular session, no future time, and exact symbol/master mapping. The submission deadline is bounded by both timestamps. Older prices are indicative only. No circuit limit is fabricated. The existing BUY +2% tick-rounded LIMIT and SELL MARKET rules remain unchanged. Prices can be unavailable in practice because the existing service caches minute bars. This commit does not establish exchange-grade freshness, guarantee executable pricing, or authorize production order placement. A separately reviewed real-feed acceptance is required before release.
+
+Zero actual capital remains a valid no-BUY condition. No paper capital or fake transaction is needed. WebUI derives live authorization from the actual per-account gate; MTF remains offline only. No changes to the Trinity Momentum source or its quote service.

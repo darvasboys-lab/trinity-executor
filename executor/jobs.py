@@ -900,7 +900,7 @@ def production_cli(args):
     from .dhan import credentials, reader_for_account, account_route
     from .instruments import parse_master
     from .portfolio import PortfolioJournal, cnc_fee_estimate
-    from .tickets import prepare_trinity_current, collect_dhan_inputs, TicketJournal
+    from .tickets import prepare_trinity_current, collect_trinity_inputs, TicketJournal
     from .trinity_source import module_at, private
     import sys
     clock=lambda:datetime.now(timezone.utc)
@@ -939,7 +939,6 @@ def production_cli(args):
     def reviewed_master():
         path=args.root/'data'/'scrip_master.csv';_check_file(path);raw=path.read_bytes()
         if sha256(raw).hexdigest()!=args.master_sha256:raise ValueError('Reviewed master hash required')
-        if args.job=='execute' and args.trade_timezone is None:raise ValueError('Verified quote timezone required')
         return parse_master(raw.decode('utf-8-sig'))
     def eligibility_for(p,master,plan,reader,data):
         snap=p.ledger.snapshot();own=p.ownership(snap)
@@ -971,8 +970,7 @@ def production_cli(args):
         def collect(user,plan):
             reader=reader_for_account(store);data=evidence(store,required=False)
             eligible=eligibility_for(p,master,plan,reader,data)
-            return collect_dhan_inputs(reader,plan,master=master,eligible=eligible,fee_reserve=cnc_fee_estimate,
-                         max_quote_age_seconds=5,trade_timezone=args.trade_timezone,clock=clock)
+            return collect_trinity_inputs(plan,master=master,eligible=eligible,fee_reserve=cnc_fee_estimate,clock=clock)
         return authorized_cnc_job(p,adapter,job,clock=clock,sessions=sessions,load_current=lambda u,d:load_plan(args.active_app,args.accounts,u,d),collect_inputs=collect,resolve=resolve,send=send)
     def reconcile(store):
         from .execution import phase10_authorization

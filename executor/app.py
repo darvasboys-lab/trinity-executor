@@ -18,6 +18,7 @@ from cryptography.fernet import InvalidToken
 from .auth import SessionAuth
 from .dhan import AccountRoute, DhanError, credentials, load_account_route, reader_for_account, routed, test_connection, token_expiry
 from .tickets import TicketJournal, TicketConflict
+from .execution import cnc_authorization
 from .jobs import Operations, pairing, TelegramSender
 
 PREFIX = '/api/trinity-executor'
@@ -131,9 +132,10 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
             route_status = {'mode':route.mode,'expected_ip':route.expected_ip,'local_address':route.local_address,'proxy_url':route.proxy}
         except (OSError, ValueError, TypeError, DhanError, InvalidToken):
             pass
+        authorization=cnc_authorization(store)
         return {'user':user,**store.settings(),'route':route_status,'product':store.product_mode(),'credentials_saved':store.has_credentials(), 'credential_status': credential_status,
                 'broker_connected':observation['connected'] if observation else None,
-                'operations':ops,'live_enabled':False,'dry_run':dry_run}
+                'operations':ops,'live_enabled':authorization['enabled'],'live_authorization':authorization,'dry_run':dry_run}
 
     def settings_notice(store,before):
         if dry_run:return

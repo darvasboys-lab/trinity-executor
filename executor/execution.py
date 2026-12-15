@@ -35,7 +35,7 @@ def phase10_authorization(store):
             if (set(data)=={'phase','user','client_id','release_sha','approved'}
                     and data['phase']==10 and data['user']==store.db.parent.name
                     and data['client_id']==cfg['client_id'] and data['approved'] is True
-                    and isinstance(data['release_sha'],str) and len(data['release_sha'])==40
+                    and isinstance(data['release_sha'],str) and len(data['release_sha']) in (40,64)
                     and all(c in '0123456789abcdef' for c in data['release_sha'])):
                 evidence='PRESENT_UNREVIEWED'
         except Exception:
@@ -75,7 +75,7 @@ def cnc_authorization(store, *, fixture_release=None):
             if (set(data)!={'phase','user','client_id','route_sha256','release_sha','approved'} or
                 data['phase']!=10 or data['user']!=store.db.parent.name or data['client_id']!=cfg['client_id'] or
                 data['route_sha256']!=route_fingerprint(store) or data['approved'] is not True or
-                not isinstance(data['release_sha'],str) or len(data['release_sha'])!=40 or
+                not isinstance(data['release_sha'],str) or len(data['release_sha']) not in (40,64) or
                 any(c not in '0123456789abcdef' for c in data['release_sha'])):raise ValueError('Invalid authorization')
             evidence='PRESENT_UNREVIEWED'
             rehearsal=(root/'DRY_RUN').exists() or root.parent.name=='rehearsal'
@@ -484,6 +484,12 @@ class OfflineExecutor:
         if fresh is None:raise TicketConflict('Current ticket no longer eligible')
         used={fresh['symbol']}|({h['symbol'] for h in plan['holdings']} if fresh['side']=='BUY' else set())
         deadline=min([observed+timedelta(seconds=min(5,inputs['max_quote_age_seconds']))]+[inputs['quotes'][symbol].received_at+timedelta(seconds=min(5,inputs['max_quote_age_seconds'])) for symbol in used])
+        # Trinity reference time is not an exchange last-trade time. Its
+        # original age must remain bounded through the final claim/send.
+        for symbol in used:
+            q=inputs['quotes'][symbol]
+            if q.reference_at is not None:
+                deadline=min(deadline,q.reference_at+timedelta(seconds=min(5,inputs['max_quote_age_seconds'])))
         if j._clock(self.clock())>deadline:raise TicketConflict('Execution quote fetch expired')
         if saved['mode']=='Manual Approval' and saved['side']=='BUY' and abs(Decimal(fresh['limit_price'])/Decimal(saved['limit_price'])-1)>Decimal('0.02'):
             # Replace the preview, not the claimed business intent; old approval is invalid.
