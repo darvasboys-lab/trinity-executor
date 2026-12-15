@@ -127,7 +127,8 @@ class AccountStore:
             ciphertext = self._cipher().encrypt(credentials)
         with self._connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
-            if mode is not None or capital_paise is not None or ciphertext is not None:
+            old_mode,old_capital=conn.execute('SELECT mode,capital_paise FROM preferences WHERE id=1').fetchone()
+            if (mode is not None and mode!=old_mode) or (capital_paise is not None and capital_paise!=old_capital):
                 conn.execute('UPDATE preferences SET settings_generation=settings_generation+1 WHERE id=1')
             if mode == 'Paused':
                 conn.execute("UPDATE preferences SET resume_mode=CASE WHEN mode='Paused' THEN resume_mode ELSE mode END, mode='Paused' WHERE id=1")

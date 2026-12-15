@@ -40,7 +40,9 @@ def main():
     except (OSError,ValueError,TypeError):
         # Cutoff/poll still run for previously recorded fixture orders.
         dates=frozenset()
-    result=rehearsal_tick(root,dates,clock=clock,scenarios={'udit':args.udit,'aman':args.aman})
+    if bool(args.recorded)!=bool(args.recorded_sha256):p.error('Recorded capture and reviewed hash are both required')
+    provider=recorded_provider(root,args.recorded,args.recorded_sha256,dates) if args.recorded else None
+    result=rehearsal_tick(root,dates,clock=clock,scenarios={'udit':args.udit,'aman':args.aman},provider=provider)
     print(json.dumps({'at':now.isoformat(),'dry_run':True,'input_mode':'RECORDED' if provider else 'SYNTHETIC','delivery':'FAKE', 'accounts':[{'user':x['user'],'reason':x['reason'],'real_broker_calls':x['real_broker_calls'],'orders':len(x['orders'])} for x in result]},sort_keys=True))
     if any(x['reason']!='Verification only' for x in result):raise SystemExit(1)
 

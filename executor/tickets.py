@@ -1,6 +1,6 @@
 """Phase 05 offline sizing core: no broker calls, approval writes or order sends."""
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
@@ -49,7 +49,8 @@ def verified_price(instrument, quote, now, max_age_seconds):
         raise ValueError('Executable Dhan quote unavailable')
     traded,received=quote.trade_at.astimezone(IST),quote.received_at.astimezone(IST)
     if (traded.date()!=now.date() or traded.time()<time(9,15)
-            or not traded<=received<=now or (now-received).total_seconds()>min(5,max_age_seconds)):
+            or traded>received+timedelta(seconds=3) or received>now
+            or (now-received).total_seconds()>min(5,max_age_seconds)):
         raise ValueError('Stale or wrong-session Dhan quote')
     return Decimal(paise(quote.price))/100
 

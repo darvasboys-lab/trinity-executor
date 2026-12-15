@@ -110,6 +110,8 @@ def test_a02_failed_recheck_invalidates_previous_identity(bad):
         calls.append(req.url.path)
         if req.url.path.endswith('/holdings'):
             return httpx.Response(200,json=[{'dhanClientId':'101','totalQty':2}])
+        if req.url.path.endswith('/profile'):
+            return httpx.Response(200,json={'dhanClientId':bad['dhanClientId']})
         assert req.url.path.endswith('/fundlimit')
         return httpx.Response(200, json=bad if len(calls)>1 else
                               {'dhanClientId':'101','availableBalance':0})
@@ -119,7 +121,7 @@ def test_a02_failed_recheck_invalidates_previous_identity(bad):
         reader.funds()
     if bad['dhanClientId']!='101':
         with pytest.raises(DhanError):reader.holdings()
-        assert calls[-1].endswith('/fundlimit')
+        assert calls[-1].endswith('/profile')
     else:
         assert reader.holdings()==[{'dhanClientId':'101','totalQty':2}]
         assert calls[-1].endswith('/holdings')
@@ -129,7 +131,7 @@ def test_a02_failed_recheck_invalidates_previous_identity(bad):
 @pytest.mark.parametrize('method', ['positions','holdings'])
 def test_t07_foreign_row_rejected_even_after_valid_funds(method):
     def broker(req):
-        if req.url.path.endswith('/fundlimit'):
+        if req.url.path.endswith(('/fundlimit','/profile')):
             return httpx.Response(200,json={'dhanClientId':'101','availableBalance':1})
         return httpx.Response(200,json=[{'dhanClientId':'101'},{'dhanClientId':'202'}])
     reader = DhanReader(CONFIG,httpx.MockTransport(broker))
@@ -140,7 +142,7 @@ def test_t07_foreign_row_rejected_even_after_valid_funds(method):
 @pytest.mark.parametrize('payload', [None, {}, [None], []])
 def test_c05_empty_is_distinct_from_unreadable(payload):
     def broker(req):
-        if req.url.path.endswith('/fundlimit'):
+        if req.url.path.endswith(('/fundlimit','/profile')):
             return httpx.Response(200,json={'dhanClientId':'101','availableBalance':1})
         return httpx.Response(200,json=payload)
     reader = DhanReader(CONFIG,httpx.MockTransport(broker))

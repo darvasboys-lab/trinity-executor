@@ -112,8 +112,16 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
         if dry_run: raise HTTPException(409, 'Verification-only account')
         try:
             with store.credential_lock():
+                payload=None
+                if body.credentials:
+                    payload=body.credentials.payload()
+                    previous=json.loads(store.load_credentials() or b'{}')
+                    if previous.get('client_id')==payload.get('client_id'):
+                        payload.update({k:previous[k] for k in ('proxy_username','proxy_password') if k in previous})
                 store.configure(mode=body.mode, capital_paise=body.capital_paise,
-                                credentials=json.dumps(body.credentials.payload()).encode() if body.credentials else None)
+                                credentials=json.dumps(payload).encode() if payload else None)
+                if payload:
+                    Operations(store).connection(clock(),connected=None,evidence={'reason':'Credentials updated; verify connection'},generation=TicketJournal(store).context()['settings_generation'])
         except (OSError, ValueError, sqlite3.Error):
             raise HTTPException(503, 'Unable to save private settings') from None
         return status(user, store)
@@ -132,8 +140,8 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
         ops=Operations(store)
         try:
             evidence=test_connection(store)
-            # Initial token creation may change generation during the check;
-            # preserve the starting generation, never bless a concurrent setup.
+            # Credential refresh does not invalidate ticket settings. Record
+            # the starting preference generation for this connection observation.
             ops.connection(clock(),connected=True,evidence=evidence,generation=generation)
             return {'user': user, **evidence}
         except DhanError as exc:

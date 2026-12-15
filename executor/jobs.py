@@ -1,4 +1,4 @@
-"""Phase 03 maintenance commands; scheduling/install deferred until deployment."""
+"""Maintenance, private observations and pre-live locked scheduled commands."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9,11 +9,22 @@ from .instruments import refresh_master
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('job',choices=('refresh-tokens','refresh-master'))
+    parser.add_argument('job',choices=('refresh-tokens','refresh-master','prepare','execute','cutoff','reconcile','maintenance'))
     parser.add_argument('--root',type=Path,default=Path.home()/'Trinity'/'executor')
+    parser.add_argument('--active-app',type=Path,default=Path.home()/'Trinity/v2/current/app')
+    parser.add_argument('--accounts',type=Path,default=Path.home()/'Trinity/v2/accounts')
+    parser.add_argument('--auth-dir',type=Path,default=Path.home()/'Trinity/v2/auth')
+    parser.add_argument('--calendar',type=Path,action='append',default=[])
+    parser.add_argument('--calendar-sha256',action='append',default=[])
+    parser.add_argument('--master-sha256')
+    parser.add_argument('--evidence-dir',type=Path,help='Private operator-reviewed current normalized account evidence')
+    parser.add_argument('--trade-timezone',choices=('Asia/Kolkata','UTC'))
+    parser.add_argument('--send-private',action='store_true',help='Explicitly use existing paired private Telegram destination')
     args=parser.parse_args()
-    if (args.root/'DRY_RUN').exists():
-        parser.error('Dhan maintenance disabled in verification runtime')
+    if (args.root/'DRY_RUN').exists() or args.root.parent.name=='rehearsal':
+        parser.error('Production jobs disabled in verification runtime')
+    if args.job in ('prepare','execute','cutoff','reconcile','maintenance'):
+        return production_cli(args)
     if args.job=='refresh-master':
         from .paths import private_directory
         private_directory(args.root)
@@ -179,7 +190,7 @@ class Operations:
 
     def connection(self,now,*,connected,evidence,generation):
         # Store only approved scalar diagnostics, not raw broker replies or secrets.
-        fields=('reason','broker_code','observed_egress','intended_egress','egress_checked_at','funds_identity_verified','broker_ip_registration_verified')
+        fields=('reason','broker_code','observed_egress','intended_egress','egress_checked_at','egress_warning','funds_identity_verified','broker_ip_registration_verified')
         self._record('connection','connection',dict(connected=connected,settings_generation=generation,
             **{k:evidence[k] for k in fields if k in evidence}), 'RECORDED',now)
 
@@ -221,10 +232,14 @@ class Operations:
         target=sha256(chat.encode()).hexdigest() if chat else None
         with self.store._connection() as db:
             db.execute('BEGIN IMMEDIATE')
-            row=db.execute('SELECT body,state,target FROM job_runs WHERE user=? AND key=?',(self.user,key)).fetchone()
+            row=db.execute('SELECT body,state,target,updated FROM job_runs WHERE user=? AND key=?',(self.user,key)).fetchone()
             if row:
                 if row[1]=='SENT':return True
-                if row[1] in ('SENDING','UNKNOWN'):return False
+                if row[1]=='SENDING':
+                    if (datetime.fromisoformat(at)-datetime.fromisoformat(row[3])).total_seconds()>30:
+                        db.execute("UPDATE job_runs SET state='UNKNOWN',updated=? WHERE user=? AND key=? AND state='SENDING'",(at,self.user,key))
+                    return False
+                if row[1]=='UNKNOWN':return False
                 if not pairing_error and row[2] is not None and row[2]!=target:
                     db.execute("UPDATE job_runs SET state='PAIRING_CHANGED',updated=? WHERE user=? AND key=?",(at,self.user,key));return False
                 # A retry retains the original message rather than changing its meaning.
@@ -248,14 +263,27 @@ class Operations:
             db.execute('UPDATE job_runs SET state=?,updated=? WHERE user=? AND key=? AND state=\'SENDING\'',(state,at,self.user,key))
         return state=='SENT'
 
+    def resolve_delivery(self,key,now,*,delivered):
+        """Operator-reviewed evidence only. Do not replay ambiguous Telegram sends."""
+        if type(delivered) is not bool:raise ValueError('Explicit delivery outcome required')
+        with self.store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute("SELECT state,updated FROM job_runs WHERE user=? AND key=? AND kind='delivery'",(self.user,key)).fetchone()
+            if row and row[0]=='SENDING' and (datetime.fromisoformat(stamp(now))-datetime.fromisoformat(row[1])).total_seconds()>30:
+                db.execute("UPDATE job_runs SET state='UNKNOWN' WHERE user=? AND key=?",(self.user,key))
+            changed=db.execute("UPDATE job_runs SET state=?,updated=? WHERE user=? AND key=? AND kind='delivery' AND state='UNKNOWN'",
+                ('SENT' if delivered else 'FAILED',stamp(now),self.user,key)).rowcount
+        if not changed:raise ValueError('No uncertain delivery to resolve')
+
     def ticket_message(self,plan,now,*,resolve,send,dry_run=False):
         if plan['user']!=self.user or plan['trade_date']!=stamp(now)[:10]:
             raise ValueError('Foreign or stale ticket plan')
-        lines=[f"{self.user.capitalize()} · {'DRY RUN · ' if dry_run else ''}15:10 ticket preview",f"Session {plan['trade_date']} · {plan['mode']}"]
+        lines=[f"{self.user.capitalize()} · {'DRY RUN · ' if dry_run else ''}{now.astimezone(IST).strftime('%H:%M')} ticket preview",f"Session {plan['trade_date']} · {plan['mode']}"]
         lines += [f"{t['side']} {t['symbol']} × {t['quantity']} · limit ₹{t['limit_price']} · {t['state']}" for t in plan['tickets']]
         if not plan['tickets']:lines.append('No eligible tickets')
         lines.append('Verification only — no approval or order.' if dry_run else 'Review current version in Royal Gold. No order submitted by this message.')
-        return self.deliver(('dry:' if dry_run else '')+'ticket:'+plan['trade_date'],'\n'.join(lines),now,resolve=resolve,send=send)
+        batch=sha256(json.dumps({'mode':plan['mode'],'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','state')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
+        return self.deliver(('dry:' if dry_run else '')+'ticket:'+plan['trade_date']+':'+batch,'\n'.join(lines),now,resolve=resolve,send=send)
 
     def incomplete_sell(self,event,now,*,resolve,send,dry_run=False):
         if event['user']!=self.user or event['remaining']<=0:
@@ -443,6 +471,13 @@ def recorded_provider(root, path, expected_hash, sessions):
     return provider
 
 
+def execution_candidates(journal,now):
+    view=journal.view(now)
+    if not time(15,20)<=now.astimezone(IST).time()<time(15,25):return []
+    mode=view['mode']
+    return [t for t in view['tickets'] if (mode=='Automatic' and t['state'] in ('PREVIEW','APPROVED')) or (mode=='Manual Approval' and t['state']=='APPROVED')]
+
+
 def rehearsal_tick(root, sessions, *, clock, scenarios, resolve=None, send=None, provider=None):
     """Single bounded scheduler tick. No Dhan calls or actual UserLedger writes.
 
@@ -477,18 +512,166 @@ def rehearsal_tick(root, sessions, *, clock, scenarios, resolve=None, send=None,
                 ops.ticket_message(view,now,resolve=resolve,send=send,dry_run=True)
             elif time(15,20)<=current<time(15,25):
                 # Never fabricate a missed 15:10 ticket, never approve via UI.
-                for t in j.view(now)['tickets']:
-                    if t['state'] not in ('PREVIEW','APPROVED') or j.context()['mode']!='Automatic':continue
+                for t in execution_candidates(j,now):
+                    if j.context()['mode']!='Automatic':continue
                     def load(u,d):return provider(u,d,previous,clock(),scenarios[u])[0]
                     def collect(u,p):return provider(u,day,previous,clock(),scenarios[u])[1]
                     try:e.submit_current(t['version'],load_current=load,collect_inputs=collect)
-                    except TicketConflict:continue
+                    except TicketConflict:
+                        refreshed=j.view(clock())
+                        if refreshed['tickets']:ops.ticket_message(refreshed,clock(),resolve=resolve,send=send,dry_run=True)
+                        continue
             elif current>=time(15,30):
                 e.cutoff();ops.closing_message(j.view(now),now,resolve=resolve,send=send,dry_run=True)
             return result('OK','Verification only')
         except Exception:
             return result('FAILED','Rehearsal step unavailable')
     with ThreadPoolExecutor(max_workers=2) as pool:return list(pool.map(run,('udit','aman')))
+
+def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None, maintain=None, resolve=None, send=None):
+    """Pre-live scheduled command path. No place/modify/cancel adapter exists.
+
+    Actual read-only preparation and confirmed-evidence accounting are wired by
+    the operator CLI. Execute/cutoff deliberately return LOCKED; report exact
+    eligible/manual-approved counts without claiming or sending any order.
+    Existing pending order evidence remains visible, never falsely cancelled.
+    """
+    from .execution import ExecutionJournal, OPEN
+    root=store.db.parent.parent.parent
+    if (root/'DRY_RUN').exists() or root.parent.name=='rehearsal':raise ValueError('Production job cannot use rehearsal runtime')
+    now=clock().astimezone(IST);day=now.date().isoformat();t=now.time()
+    ops=Operations(store);journal=ExecutionJournal(store)
+    outcome='FAILED';reason='Unavailable';result={}
+    try:
+        if job=='prepare':
+            if day not in sessions or not time(15,10)<=t<time(15,20) or prepare is None:raise ValueError('No verified preparation window/evidence')
+            view=prepare(store);result['tickets']=len(view['tickets'])
+            if send is not None:ops.ticket_message(view,clock(),resolve=resolve,send=send)
+            outcome,reason='OK','Prepared private preview; live locked'
+        elif job=='execute':
+            if day not in sessions or not time(15,20)<=t<time(15,25):raise ValueError('No verified execution window')
+            result['eligible_tickets']=len(execution_candidates(journal,now))
+            reason='LOCKED: Phase 10 not authorized; zero submissions'
+        elif job=='cutoff':
+            orders=[r for r in journal.orders() if r['trade_date']<day or (r['trade_date']==day and t>=time(15,25))]
+            result['open_orders']=sum(r['state'] in OPEN for r in orders)
+            result['incomplete_sells']=sum(r['side']=='SELL' and r['filled']<r['quantity'] and r['state']!='NOT_SENT' for r in orders)
+            reason='LOCKED: no live cancellation adapter; verify pending broker orders independently'
+        elif job=='reconcile':
+            if reconcile is None or (t<time(15,30) and not any(r['trade_date']<day for r in journal.orders())):raise ValueError('No reconciliation window/evidence')
+            result.update(reconcile(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') else 'OK'
+            reason='Confirmed local accounting only; no broker replay'
+            if send is not None:ops.closing_message(journal.view(clock()),clock(),resolve=resolve,send=send)
+        elif job=='maintenance':
+            if not time(17)<=t<time(18) or maintain is None:raise ValueError('No maintenance window/evidence')
+            result.update(maintain(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') or result.get('token_error') else 'OK';reason='Read-only/token maintenance; no orders'
+        else:raise ValueError('Unknown job')
+    except Exception:
+        # Do not emit exception details, broker secrets, paths or private evidence.
+        outcome='FAILED';reason='Verified job inputs or private operation unavailable'
+    at=clock();ops.heartbeat(at,at+timedelta(minutes=2),job=job,outcome=outcome)
+    return {'user':journal.user,'job':job,'outcome':outcome,'reason':reason,'live_enabled':False,'real_order_mutations':0,**result}
+
+
+def production_cli(args):
+    """Operator-only pre-live dispatch. Reviewed input semantics required.
+
+    The supplied account evidence is independently normalized by the operator;
+    do not infer eligible cash, delivery, personal allocation or fee evidence
+    from generic Dhan totals. Real unattended collection remains a staging task.
+    """
+    import os
+    from .dhan import credentials, reader_for_account, account_route
+    from .instruments import parse_master
+    from .portfolio import PortfolioJournal, cnc_fee_estimate
+    from .tickets import prepare_dhan_current, TicketJournal
+    from .trinity_source import module_at, private
+    import sys
+    clock=lambda:datetime.now(timezone.utc)
+    sessions=set()
+    try:
+        if len(args.calendar)!=len(args.calendar_sha256):raise ValueError('Calendar hashes required')
+        for path,digest in zip(args.calendar,args.calendar_sha256):sessions.update(reviewed_sessions(path,int(path.stem),digest))
+    except (OSError,ValueError,TypeError):
+        # Missing calendar blocks prepare/execute, never hides overdue cutoff.
+        sessions=set()
+    if args.job in ('prepare','execute') and not sessions:raise SystemExit('Reviewed exchange calendar required')
+    if args.job=='prepare':
+        # Existing calendar adapter reads the same reviewed year JSONs.
+        parents={p.resolve().parent for p in args.calendar}
+        if len(parents)!=1:raise SystemExit('One reviewed calendar directory required')
+        os.environ['TRINITY_CALENDAR_DIR']=str(parents.pop())
+    if args.job in ('prepare','reconcile','maintenance'):
+        app=Path(args.active_app).resolve(strict=True);base=Path(args.accounts).absolute()
+        # Trust only operator-selected installed source. UserLedger imports the
+        # exact auth module during connect; do not import an unrelated checkout.
+        sys.modules['trinity_auth']=module_at(app/'trinity_auth.py','trinity_auth')
+        ledger_module=module_at(app/'trinity_ledger.py','executor_job_ledger')
+        def portfolio(store):
+            user=store.db.parent.name
+            private(base,True);private(base/user,True);private(base/user/'portfolio.sqlite3')
+            return PortfolioJournal(store,ledger_module.UserLedger(user,base=base))
+    def evidence(store,*,required=True):
+        if args.evidence_dir is None:
+            if required:raise ValueError('Reviewed normalized account evidence required')
+            return {}
+        directory=Path(args.evidence_dir).absolute();private(directory,True)
+        path=directory/(store.db.parent.name+'.local.json');_check_file(path)
+        data=json.loads(path.read_text())
+        cfg=credentials(store);account_route(store).check_identity(cfg)
+        if data.get('verified') is not True or data.get('user')!=store.db.parent.name or data.get('client_id')!=cfg['client_id']:
+            raise ValueError('Account evidence mismatch')
+        return data
+    if args.job=='prepare':
+        path=args.root/'data'/'scrip_master.csv';_check_file(path);raw=path.read_bytes()
+        if sha256(raw).hexdigest()!=args.master_sha256:raise SystemExit('Reviewed master hash required')
+        master=parse_master(raw.decode('utf-8-sig'))
+        if args.trade_timezone is None:raise SystemExit('Verified quote timezone required')
+        def prepare(store):
+            p=portfolio(store);data=evidence(store)
+            def eligibility(user,plan,reader):
+                at=datetime.fromisoformat(data['observed_at']);now=clock()
+                if not aware(at) or not 0<=(now-at).total_seconds()<=5 or at.astimezone(IST).date().isoformat()!=plan['trade_date']:
+                    raise ValueError('Current normalized cash/ownership evidence required')
+                reader.verify_identity()
+                return p.eligibility(**data['eligibility'])
+            return prepare_dhan_current(p,args.active_app,args.accounts,master=master,eligibility=eligibility,
+                fee_reserve=cnc_fee_estimate,max_quote_age_seconds=5,trade_timezone=args.trade_timezone,clock=clock)
+    else:prepare=None
+    def reconcile(store):
+        p=portfolio(store);data=evidence(store,required=False)
+        if data.get('reports'):
+            for item in data['reports']:p.reconcile(item['version'],item['report'])
+        if args.trade_timezone is None:raise ValueError('Verified trade timezone required')
+        return p.sync_confirmed(data.get('fee_evidence',{}),trade_timezone=args.trade_timezone)
+    def maintain(store):
+        # Same account route; no broker mutation. Local confirmed accounting is
+        # independent of renewal outcome and can be retried after release.
+        result={'token_refreshed':False};ops=Operations(store)
+        generation=TicketJournal(store).context()['settings_generation']
+        try:
+            if store.has_credentials():
+                info=refresh_token(store);result['token_refreshed']=True
+                ops.connection(clock(),connected=True,evidence=info,generation=generation)
+        except DhanError as exc:
+            result['token_error']=exc.code
+            ops.connection(clock(),connected=False,evidence=exc.details(),generation=generation)
+        if args.trade_timezone:result.update(reconcile(store))
+        return result
+    resolve=send=None
+    if args.send_private:
+        send=TelegramSender(os.environ.get('TRINITY_TELEGRAM_TOKEN',''));resolve=lambda user:pairing(args.auth_dir,user)
+    def run(user):
+        try:return production_job(AccountStore(args.root,user),args.job,clock=clock,sessions=sessions,prepare=prepare,reconcile=reconcile,maintain=maintain,resolve=resolve,send=send)
+        except Exception:return {'user':user,'job':args.job,'outcome':'FAILED','reason':'Private account unavailable','live_enabled':False,'real_order_mutations':0}
+    with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(run,('udit','aman')))
+    if args.job=='maintenance' and time(17)<=clock().astimezone(IST).time()<time(18):
+        try:refresh_master(args.root/'data'/'scrip_master.csv')
+        except Exception:results.append({'job':'master','outcome':'FAILED','reason':'Instrument refresh unavailable'})
+    # Omit execution references and private details from scheduler logs.
+    print(json.dumps([{k:v for k,v in r.items() if k not in ('pending','pending_evidence')} for r in results],sort_keys=True))
+    if any(r['outcome']!='OK' for r in results):raise SystemExit(1)
+
 
 if __name__=='__main__':
     main()

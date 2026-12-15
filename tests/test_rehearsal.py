@@ -178,7 +178,7 @@ def test_a03_failed_totp_then_recovery_once(tmp_path):
     def broker(req):
         calls.append(req.url.path)
         if req.url.host=='auth.dhan.co':
-            if len(calls)==1:return httpx.Response(400,json={'errorCode':'DH-999','errorMessage':'Invalid TOTP'})
+            if len(calls)<=2:return httpx.Response(400,json={'errorCode':'DH-999','errorMessage':'Invalid TOTP'})
             return httpx.Response(200,json={'dhanClientId':'101','accessToken':'new'})
         return httpx.Response(200,json={'dhanClientId':'101','availableBalance':10})
     with pytest.raises(DhanError):refresh_token(u,httpx.MockTransport(broker))

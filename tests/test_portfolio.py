@@ -252,14 +252,15 @@ def test_t04_partial_late_and_manual_completion_accounted(ledgers):
     assert sum(c[0]=='place' for c in b.calls)==1
 
 
-def test_confirmed_fill_waits_for_fees_and_recovers_from_journal(ledgers):
+def test_confirmed_fill_estimates_fees_and_recovers_from_journal(ledgers):
     j=ledgers[3]['udit'];import_rows(j,[],empty=True);t=ticket(j);b,e=engine(j);send(e,t)
     corr=j.orders()[0]['correlation'];b.fill(corr,t['quantity'],'B1','FILLED')
     b.reports[corr]['trades'][0]['exchange_time']='2026-12-15 15:20:00';e.poll()
-    assert j.sync_confirmed({},trade_timezone='Asia/Kolkata')['pending_evidence']==['B1']
-    assert j.ledger.snapshot()['revision']==1 and j.view(SEND)['accounting']['pending_count']==1
-    assert j.sync_confirmed({'B1':{'fees':1000,'final':False}},trade_timezone='Asia/Kolkata')['pending_evidence']==[]
-    assert j.ledger.snapshot()['charges']==1000
+    from executor.portfolio import cnc_fee_estimate
+    assert j.sync_confirmed({},trade_timezone='Asia/Kolkata')['pending_evidence']==[]
+    assert j.ledger.snapshot()['revision']==2 and j.view(SEND)['accounting']['pending_count']==0
+    assert j.ledger.snapshot()['charges']==cnc_fee_estimate('BUY',t['security_id'],t['quantity'],100000)
+    assert j.sync_confirmed({},trade_timezone='Asia/Kolkata')['synced']==0
     assert j.view(SEND)['accounting']['provisional_fee_symbols']==[t['symbol']]
     j=reopen(ledgers)
     assert j.sync_confirmed({'B1':{'fees':250,'final':True}},trade_timezone='Asia/Kolkata')['pending']==[]

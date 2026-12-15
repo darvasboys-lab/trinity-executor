@@ -1,4 +1,4 @@
-# Template only. Replace @USER@ and @HOME@ after verifying VM paths.
+# Template only. Replace @USER@, @HOME@ and @PUBLIC_HTTPS_ORIGIN@ after verifying VM paths.
 # Do not install/enable as part of Phase 01 local build.
 [Unit]
 Description=Trinity Executor — independent foundation
@@ -9,6 +9,9 @@ Type=simple
 User=@USER@
 WorkingDirectory=@HOME@/Trinity/executor/app
 ExecStart=@HOME@/Trinity/executor/.venv/bin/python -m executor
+Environment="TRINITY_PUBLIC_ORIGIN=@PUBLIC_HTTPS_ORIGIN@"
+Environment="TRINITY_AUTH_DIR=@HOME@/Trinity/v2/auth"
+Environment="TRINITY_EXECUTOR_ROOT=@HOME@/Trinity/executor"
 UMask=0077
 Restart=on-failure
 RestartSec=3

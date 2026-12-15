@@ -44,6 +44,14 @@ class ExecutionJournal(TicketJournal):
                 user TEXT NOT NULL, trade_ref TEXT NOT NULL, version TEXT NOT NULL,
                 quantity INTEGER NOT NULL, price_paise INTEGER NOT NULL, body TEXT NOT NULL,
                 PRIMARY KEY(user,trade_ref))''')
+            # Repair old terminal zero-fill BUY reservations, without touching
+            # unresolved orders or any accounted/unaccounted partial fill.
+            db.execute("""UPDATE order_intents SET reserved_paise=0
+                WHERE user=? AND side='BUY' AND state IN ('CANCELLED','EXPIRED')
+                AND EXISTS(SELECT 1 FROM broker_orders b WHERE b.user=order_intents.user
+                    AND b.version=order_intents.version AND b.filled=0)
+                AND NOT EXISTS(SELECT 1 FROM fills f WHERE f.user=order_intents.user
+                    AND f.version=order_intents.version)""",(self.user,))
 
     def claim(self, version, fresh, now, *, client_id, tick, eligible_cash, sellable, reprice=False, fee_reserve=None, deadline=None, clock=None):
         """Trusted fresh ticket + eligibility from Phase 05/07; never browser input.
@@ -179,11 +187,11 @@ class ExecutionJournal(TicketJournal):
             if any(report.get(k)!=v for k,v in expected.items()) or not report.get('order_id') or oid not in (None,report['order_id']):
                 raise ValueError('Broker identity or order mismatch')
             status=report['status']; filled=report['filled']; trades=report['trades']
-            if status not in ('OPEN',*FINAL) or type(filled) is not int or not oldfilled<=filled<=t['quantity'] or not isinstance(trades,list):
+            if status not in ('OPEN','UNKNOWN',*FINAL) or type(filled) is not int or not oldfilled<=filled<=t['quantity'] or not isinstance(trades,list):
                 raise ValueError('Inconsistent broker observation')
             if state in FINAL and status!=state:
                 raise ValueError('Terminal status cannot regress')
-            if (status=='FILLED')!=(filled==t['quantity']) or (status=='REJECTED' and filled):
+            if (status!='UNKNOWN' and (status=='FILLED')!=(filled==t['quantity'])) or (status=='REJECTED' and filled):
                 raise ValueError('Inconsistent terminal quantity')
             seen=set(); total=0
             for trade in trades:
@@ -199,9 +207,9 @@ class ExecutionJournal(TicketJournal):
                 db.execute('INSERT OR IGNORE INTO fills VALUES (?,?,?,?,?,?)',(self.user,ref,version,q,p,body))
             if total!=filled or db.execute('SELECT COALESCE(SUM(quantity),0) FROM fills WHERE user=? AND version=?',(self.user,version)).fetchone()[0]!=filled:
                 raise ValueError('Incomplete trade evidence')
-            new=status if status in FINAL else ('CANCEL_PENDING' if cancel!='NONE' else ('PARTIAL' if filled else 'ACK'))
+            new=status if status in FINAL else ('CANCEL_PENDING' if cancel!='NONE' else ('UNKNOWN' if status=='UNKNOWN' else ('PARTIAL' if filled else 'ACK')))
             cs='CONFIRMED' if status=='CANCELLED' else ('EXPIRED' if status=='EXPIRED' else ('NOT_NEEDED' if status in ('FILLED','REJECTED') else cancel))
-            db.execute('UPDATE broker_orders SET order_id=?,filled=?,cancel_state=?,reason=NULL WHERE user=? AND version=?',(report['order_id'],filled,cs,self.user,version))
+            db.execute('UPDATE broker_orders SET order_id=?,filled=?,cancel_state=?,reason=? WHERE user=? AND version=?',(report['order_id'],filled,cs,'Unrecognized broker order status' if status=='UNKNOWN' else None,self.user,version))
             reserve=0 if new=='REJECTED' or (new in ('CANCELLED','EXPIRED') and not filled) or t['side']=='SELL' else filled*paise(t['limit_price'])+t['fee_reserve_paise'] if new in ('CANCELLED','EXPIRED') else None
             db.execute('UPDATE order_intents SET state=?,reserved_paise=COALESCE(?,reserved_paise) WHERE user=? AND version=?',(new,reserve,self.user,version))
 
@@ -417,7 +425,7 @@ class DhanOrderFixtureAdapter:
         row=rows[0];oid=self._key(row['orderId'])
         if row['dhanClientId']!=self.client_id or row['correlationId']!=corr or row['exchangeSegment']!='NSE_EQ' or row['productType']!='CNC' or row['orderType']!='LIMIT' or row['validity']!='DAY':
             raise ValueError('Foreign or inconsistent order')
-        status={'TRANSIT':'OPEN','PENDING':'OPEN','PART_TRADED':'OPEN','TRADED':'FILLED','CANCELLED':'CANCELLED','EXPIRED':'EXPIRED','REJECTED':'REJECTED'}[row['orderStatus']]
+        status={'TRANSIT':'OPEN','PENDING':'OPEN','PART_TRADED':'OPEN','TRADED':'FILLED','CANCELLED':'CANCELLED','EXPIRED':'EXPIRED','REJECTED':'REJECTED'}.get(row.get('orderStatus'),'UNKNOWN')
         response=self._call('GET','/trades/'+oid);response.raise_for_status();trades=response.json()
         if not isinstance(trades,list):raise ValueError('Unavailable trade list')
         clean=[]
@@ -431,6 +439,13 @@ class DhanOrderFixtureAdapter:
 
     def cancel(self,order_id):
         r=self._call('DELETE','/orders/'+self._key(order_id))
-        if r.status_code==202:return True
+        if r.status_code in (200,202):
+            # A successful HTTP response is only a cancellation acknowledgement.
+            # An explicit broker rejection in a 200 response is not an ACK.
+            try:data=r.json()
+            except ValueError:data=None
+            if isinstance(data,dict) and (data.get('errorCode') or str(data.get('status','')).lower() in ('failure','failed','error') or data.get('orderStatus')=='REJECTED'):
+                return False
+            return True
         # Explicit non-success is not proof of order cancellation.
         r.raise_for_status();return False

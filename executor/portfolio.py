@@ -4,6 +4,7 @@ Trusted internal inputs only. No broker mutations, public routes or production
 wiring. All persistence belongs to the existing per-account executor database.
 """
 from datetime import datetime
+from decimal import Decimal, ROUND_CEILING
 from hashlib import sha256
 import json
 import re
@@ -13,6 +14,50 @@ from .execution import ExecutionJournal
 from .tickets import paise, amount
 
 IST = ZoneInfo('Asia/Kolkata')
+
+
+def cnc_fee_estimate(side, security_id, quantity, price_paise):
+    """Conservative normal Dhan NSE delivery estimate in integer paise.
+
+    Tariff: dhan.co/pricing/, checked 2026-12-14. No brokerage for ordinary
+    equity delivery. Round STT/stamp up to whole rupees and remaining items
+    up to paise. Reserve DP charge on every SELL fill conservatively, though
+    the actual tariff is per instruction/ISIN. Not a final contract note or
+    a bound on exceptional/non-CNC charges; review tariff before release.
+    """
+    if side not in ('BUY','SELL') or type(security_id) is not int or security_id<=0:
+        raise ValueError('Ordinary NSE CNC execution required')
+    if not amount(quantity) or not amount(price_paise):
+        raise ValueError('Positive fill required')
+    turnover=Decimal(quantity*price_paise)
+    def ceil(x):return int(x.to_integral_value(rounding=ROUND_CEILING))
+    stt=100*ceil(turnover*Decimal('0.001')/100)
+    stamp=100*ceil(turnover*Decimal('0.00015')/100) if side=='BUY' else 0
+    exchange=ceil(turnover*Decimal('0.000030699'))
+    sebi=ceil(turnover*Decimal('0.000001'))
+    ipft=ceil(turnover*Decimal('0.000000001'))
+    dp=1250 if side=='SELL' else 0
+    gst=ceil(Decimal(exchange+sebi+ipft+dp)*Decimal('0.18'))
+    return stt+stamp+exchange+sebi+ipft+dp+gst
+
+
+def uncertain_closed_sign(snapshot, provisional):
+    """Only withhold BUY sizing if normal-tariff uncertainty can change loss sign.
+
+    Match conservatively by closed trade symbol and lifetime. For a supplied
+    provisional charge use at least the estimator as the upper end of the
+    ordinary-CNC fee range. Zero is a deliberately loose lower end. If
+    several lifetimes share a date this overstates, never understates, risk.
+    Final fees must be reconciled against actual broker evidence.
+    """
+    for sale in snapshot['strategy']['sold']:
+        rows=[e for e in provisional if e['symbol']==sale['symbol'] and sale['bought']<=e['date']<=sale['date']]
+        if not rows:continue
+        net=Decimal(str(sale['netPnl']))*100
+        gross=net+sum(e['fees'] for e in rows)
+        upper=sum(max(e['fees'],cnc_fee_estimate(e['type'].upper(),1,e['quantity'],e['price'])) for e in rows)
+        if gross-upper<0<=gross:return True
+    return False
 
 
 class AccountingPending(ValueError):
@@ -331,21 +376,22 @@ class PortfolioJournal(ExecutionJournal):
         """Reconcile durable fills plus trusted fee evidence, then retry local accounting.
 
         Mapping: exchange ref -> {'fees': integer paise, 'final': bool}.
-        Provisional amounts must be conservative, operator-supplied estimates;
-        never invent charges or a trade timestamp. Confirmed fills without that
-        evidence remain in the original journal and appear pending in /plan.
+        If a new confirmed CNC fill has no supplied fees, stage a conservative
+        normal-tariff estimate. Never invent a trade timestamp. Final verified
+        contract-note/DP evidence amends the original event.
         """
         with self.store._connection() as db:
-            rows=db.execute("SELECT f.trade_ref,l.fee_final FROM fills f LEFT JOIN owned_lots l ON f.user=l.user AND f.trade_ref=l.trade_ref WHERE f.user=?",(self.user,)).fetchall()
+            rows=db.execute("SELECT f.trade_ref,l.fee_final,f.body,i.body FROM fills f JOIN order_intents i ON i.user=f.user AND i.version=f.version LEFT JOIN owned_lots l ON f.user=l.user AND f.trade_ref=l.trade_ref WHERE f.user=?",(self.user,)).fetchall()
         missing=[]
-        for ref,final in rows:
+        for ref,final,raw,ticket_raw in rows:
             evidence=fee_evidence.get(ref)
             if final == 1 and (evidence is None or not evidence.get('final')):
                 continue
-            if evidence is None:
-                if final is None:missing.append(ref)
-                continue
             try:
+                if evidence is None:
+                    if final is not None:continue
+                    fill,ticket=json.loads(raw),json.loads(ticket_raw)
+                    evidence={'fees':cnc_fee_estimate(ticket['side'],ticket['security_id'],fill['quantity'],fill['price_paise']),'final':False}
                 if type(evidence['final']) is not bool:
                     raise ValueError('Explicit fee evidence required')
                 if final is None:
@@ -426,7 +472,7 @@ class PortfolioJournal(ExecutionJournal):
         with self.store._connection() as db:
             imported=bool(db.execute("SELECT 1 FROM owned_lots WHERE user=? AND kind='IMPORT_MANIFEST'",(self.user,)).fetchone())
             provisional=[json.loads(raw) for (raw,) in db.execute("SELECT event FROM owned_lots WHERE user=? AND fee_final=0 AND kind NOT IN ('PERSONAL','IMPORT_MANIFEST')",(self.user,))]
-        uncertain=any(e['symbol']==sale['symbol'] and sale['bought']<=e['date']<=sale['date'] for e in provisional for sale in snap['strategy']['sold'])
+        uncertain=uncertain_closed_sign(snap,provisional)
         return dict(eligible_strategy_cash_paise=None if uncertain or not reconciled or not imported or strategy_cash is None else amount(strategy_cash),
                     eligible_broker_cash_paise=None if broker_cash is None else amount(broker_cash),
                     reserved_buy_paise=amount(external_reserved),open_buys=dict(open_buys or {}),
