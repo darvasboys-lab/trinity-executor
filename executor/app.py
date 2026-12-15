@@ -65,6 +65,12 @@ class Setup(BaseModel):
     route: RouteSettings | None = None
 
 
+class ExecutionEnvironment(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    environment: Literal['TEST','LIVE']
+    confirmed: bool = False
+
+
 class Pause(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     paused: bool
@@ -136,7 +142,9 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
         return {'user':user,**store.settings(),'route':route_status,'product':store.product_mode(),'credentials_saved':store.has_credentials(), 'credential_status': credential_status,
                 'broker_connected':observation['connected'] if observation else None,
                  'broker_status':'CONNECTED' if observation and observation['connected'] is True else 'FAILED' if observation and observation['connected'] is False else 'NOT_OBSERVED' if store.has_credentials() else 'NOT_CONFIGURED',
-                'operations':ops,'live_enabled':authorization['enabled'],'live_authorization':authorization,'dry_run':dry_run}
+                'operations':ops,'live_enabled':authorization['enabled'],'live_available':authorization.get('available',False) and not dry_run,
+                'execution_environment':'LIVE' if authorization['enabled'] and not dry_run else 'TEST',
+                'live_authorization':authorization,'dry_run':dry_run}
 
     def settings_notice(store,before):
         if dry_run:return
@@ -221,6 +229,28 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
             raise HTTPException(503, 'Unable to save private settings') from None
         settings_notice(store,before)
         return status(user, store)
+
+    @app.post(PREFIX + '/execution-mode')
+    def execution_mode(request: Request, body: ExecutionEnvironment):
+        # Session and CSRF protected, account-scoped. Never create an operator
+        # approval marker or contact the broker through this route.
+        from . import execution
+        user,store=account(request,True)
+        if dry_run:raise HTTPException(409,'Isolated TEST environment')
+        try:
+            with store.setup_lock(),store.credential_lock():
+                if body.environment=='TEST':
+                    store.set_live_release(None)
+                else:
+                    if not body.confirmed or not cnc_authorization(store).get('available',False):
+                        raise HTTPException(409,'Live release and account authorization required')
+                    store.set_live_release(execution.LIVE_CNC_RELEASE)
+                    if not cnc_authorization(store)['enabled']:
+                        store.set_live_release(None)
+                        raise HTTPException(409,'Live authorization changed; remain in TEST mode')
+        except (OSError,ValueError,sqlite3.Error,InvalidToken):
+            raise HTTPException(503,'Unable to save execution environment') from None
+        return status(user,store)
 
     @app.post(PREFIX + '/pause')
     def pause(request: Request, body: Pause):

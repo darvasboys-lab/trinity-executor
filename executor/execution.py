@@ -66,14 +66,18 @@ def cnc_authorization(store, *, fixture_release=None):
     from .dhan import credentials
     root=store.db.parent.parent.parent
     path=store.db.parent/'LIVE_CNC_APPROVED.local.json'
-    evidence='ABSENT';enabled=False
+    evidence='ABSENT';enabled=False;available=False
     if path.exists() or path.is_symlink():
         evidence='INVALID'
         try:
             _check_file(path)
             if path.stat().st_size>4096:raise ValueError('Invalid authorization')
             data=json.loads(path.read_text());cfg=credentials(store)
-            if (set(data)!={'phase','user','client_id','route_sha256','release_sha','approved'} or
+            required={'phase','user','client_id','route_sha256','release_sha','approved'}
+            # Existing markers authorize Manual Approval only. Automatic requires
+            # a distinct, explicit operator-reviewed mode in the private marker.
+            if (set(data) not in (required,required|{'mode'}) or
+                data.get('mode','Manual Approval') not in ('Manual Approval','Automatic') or
                 data['phase']!=10 or data['user']!=store.db.parent.name or data['client_id']!=cfg['client_id'] or
                 data['route_sha256']!=route_fingerprint(store) or data['approved'] is not True or
                 not isinstance(data['release_sha'],str) or len(data['release_sha']) not in (40,64) or
@@ -84,12 +88,16 @@ def cnc_authorization(store, *, fixture_release=None):
                 marker=root/'DRY_RUN';_check_file(marker)
                 enabled=(root.parent.name=='rehearsal' and marker.read_text()=='trinity-isolated-verification-v1\n' and data['release_sha']==fixture_release)
             else:
-                enabled=bool(not rehearsal and LIVE_CNC_RELEASE and store.product_mode()=='CNC'
-                             and store.settings()['mode']=='Manual Approval' and data['release_sha']==LIVE_CNC_RELEASE)
-            if enabled:evidence='FIXTURE_APPROVED' if fixture_release is not None else 'APPROVED'
-        except Exception:pass
-    return {'enabled':enabled,'phase':10 if enabled else 9,'authorization_evidence':evidence,
-            'reason':'FIXTURE_ONLY' if enabled and fixture_release else 'APPROVED' if enabled else 'PHASE_09_HARD_LOCK'}
+                available=bool(not rehearsal and LIVE_CNC_RELEASE and store.product_mode()=='CNC'
+                               and store.settings()['mode']==data.get('mode','Manual Approval')
+                               and data['release_sha']==LIVE_CNC_RELEASE)
+                enabled=available and store.selected_live_release()==LIVE_CNC_RELEASE
+                if available:evidence='APPROVED' if enabled else 'REVIEWED_TEST_MODE'
+            if enabled and fixture_release is not None:evidence='FIXTURE_APPROVED'
+        except Exception:
+            available=enabled=False
+    return {'enabled':enabled,'available':available,'phase':10 if enabled else 9,'authorization_evidence':evidence,
+            'reason':'FIXTURE_ONLY' if enabled and fixture_release else 'APPROVED' if enabled else 'TEST_MODE' if available else 'PHASE_09_HARD_LOCK'}
 
 
 def cleanup_authorized(store):

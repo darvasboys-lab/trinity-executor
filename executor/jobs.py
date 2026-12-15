@@ -301,7 +301,7 @@ class Operations:
 
     @staticmethod
     def _header(title,dry_run):
-        return ('[DRY RUN] ' if dry_run else '')+title
+        return ('[TEST MODE] ' if dry_run else '')+title
 
     @staticmethod
     def _money(paise):
@@ -357,11 +357,11 @@ class Operations:
             lines.append(line)
         lines.append('Eligible Cash: '+self._money(plan.get('eligible_buy_cash_paise'))+' · Reserved: '+self._money(plan.get('reserved_buy_paise')))
         if not plan['tickets']:lines.append('No eligible BUY or SELL tickets today.')
-        elif plan['mode']=='Automatic':lines.append('🟢 <b>Status: Scheduled for Automatic Execution</b>')
+        elif plan['mode']=='Automatic':lines.append('🟡 <b>Status: TEST Mode · automatic preparation only</b>' if dry_run else '🟢 <b>Status: Scheduled for Automatic Execution</b>')
         elif plan['mode']=='Manual Approval':lines.append('🟡 <b>Status: Awaiting Manual Approval</b>' if any(t['state']!='APPROVED' for t in plan['tickets']) else '🟢 <b>Status: Manual Approval Recorded</b>')
         else:lines.append('⏸ <b>Status: Paused</b>')
         lines.append(f"⚙️ Mode: {mode} · 🕒 Preview Generated: {at.strftime('%H:%M:%S')} IST")
-        lines.append('Verification only — no approval or order.' if dry_run else 'Review current version in Royal Gold. No order submitted by this message.')
+        lines.append('TEST Mode — no approval or order sent to Dhan.' if dry_run else 'Review current version in Royal Gold. No order submitted by this message.')
         batch=sha256(json.dumps({'mode':plan['mode'],'adjustedSymbols':adjusted,'recommendations':recommendations,'allocation':plan.get('allocated_capital_paise'),'eligible_cash':plan.get('eligible_buy_cash_paise'),'broker_cash':plan.get('broker_cash_cap_paise'),'ledger_cash':plan.get('strategy_ledger_cash_paise'),'proposed_allocation':plan.get('proposed_allocation_paise'),'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','reference_cmp','order_type','state')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
         return self.deliver(('dry:' if dry_run else '')+'ticket:'+plan['trade_date']+':'+batch,'\n'.join(lines),now,resolve=resolve,send=send,html=True)
 

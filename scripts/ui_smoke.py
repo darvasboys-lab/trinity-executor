@@ -46,6 +46,6 @@ def main():
         assert not errors,errors
         assert not any('/orders' in path for _,path,_ in calls)
         browser.close()
-    print('Chromium UI smoke PASS: mobile/laptop, private views, escaped text, approvals, pause, DRY RUN, no auto broker reads, foreign response denial')
+    print('Chromium UI smoke PASS: mobile/laptop, private views, escaped text, approvals, pause, TEST MODE, no auto broker reads, foreign response denial')
 
 if __name__=='__main__':main()

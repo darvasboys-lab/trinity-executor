@@ -76,6 +76,8 @@ class AccountStore:
                     conn.execute('ALTER TABLE preferences ADD COLUMN settings_generation INTEGER NOT NULL DEFAULT 0')
                 if 'product_mode' not in {r[1] for r in conn.execute('PRAGMA table_info(preferences)')}:
                     conn.execute("ALTER TABLE preferences ADD COLUMN product_mode TEXT NOT NULL DEFAULT 'CNC' CHECK(product_mode IN ('CNC','MTF'))")
+                if 'live_selection' not in {r[1] for r in conn.execute('PRAGMA table_info(preferences)')}:
+                    conn.execute("ALTER TABLE preferences ADD COLUMN live_selection TEXT DEFAULT NULL")
                 conn.execute("INSERT OR IGNORE INTO preferences(id, mode, capital_paise) VALUES (1, 'Manual Approval', NULL)")
                 conn.execute('CREATE TABLE IF NOT EXISTS secrets (id INTEGER PRIMARY KEY CHECK(id=1), ciphertext BLOB NOT NULL)')
                 if conn.execute('SELECT 1 FROM secrets WHERE id=1').fetchone():
@@ -133,6 +135,20 @@ class AccountStore:
         with self._connection() as conn:
             return conn.execute('SELECT product_mode FROM preferences WHERE id=1').fetchone()[0]
 
+    def selected_live_release(self):
+        with self._connection() as conn:
+            return conn.execute('SELECT live_selection FROM preferences WHERE id=1').fetchone()[0]
+
+    def set_live_release(self, release):
+        """Private preference only; the release and account gate must also authorize."""
+        if release is not None and (not isinstance(release,str) or len(release) not in (40,64)
+                or any(c not in '0123456789abcdef' for c in release)):
+            raise ValueError('Invalid live release selection')
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute('UPDATE preferences SET live_selection=?,settings_generation=settings_generation+1 WHERE id=1 AND live_selection IS NOT ?',
+                         (release,release))
+
     def configure(self, *, mode=None, capital_paise=None, credentials=None, product=None):
         if product is not None and product not in ('CNC','MTF'):
             raise ValueError('Invalid product mode')
@@ -164,7 +180,12 @@ class AccountStore:
                 if changed_identity and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='broker_orders'").fetchone():
                     if conn.execute("SELECT 1 FROM broker_orders b JOIN order_intents i ON b.user=i.user AND b.version=i.version WHERE i.state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING') LIMIT 1").fetchone():
                         raise ValueError('Resolve open orders before changing account route or identity')
-            if changed_identity or (mode is not None and mode!=old_mode) or (capital_paise is not None and capital_paise!=old_capital) or (product is not None and product!=old_product):
+            changed_mode=mode is not None and mode!=old_mode
+            changed_product=product is not None and product!=old_product
+            if changed_identity or changed_mode or changed_product:
+                # A new account, route, product or execution mode needs a fresh opt-in.
+                conn.execute('UPDATE preferences SET live_selection=NULL WHERE id=1')
+            if changed_identity or changed_mode or (capital_paise is not None and capital_paise!=old_capital) or changed_product:
                 conn.execute('UPDATE preferences SET settings_generation=settings_generation+1 WHERE id=1')
             if mode == 'Paused':
                 conn.execute("UPDATE preferences SET resume_mode=CASE WHEN mode='Paused' THEN resume_mode ELSE mode END, mode='Paused' WHERE id=1")

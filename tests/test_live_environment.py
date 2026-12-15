@@ -1,0 +1,91 @@
+"""Explicit TEST/LIVE preference; no network or actual broker transport."""
+import json
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from executor import execution
+from executor.account_store import AccountStore
+from executor.app import create_app,PREFIX
+from executor.auth import SessionAuth
+from executor.paths import initialize
+from executor.tickets import TicketJournal
+from test_g_audit import route_config
+
+RELEASE='a'*64
+
+@pytest.fixture
+def account(tmp_path):
+    root=tmp_path/'executor';initialize(root,('udit','aman'))
+    store=AccountStore(root,'udit')
+    route_config(store)
+    store.save_credentials(b'{"client_id":"101","access_token":"fixture"}')
+    path=store.db.parent/'LIVE_CNC_APPROVED.local.json'
+    def marker(mode=None):
+        data=dict(phase=10,user='udit',client_id='101',route_sha256=execution.route_fingerprint(store),release_sha=RELEASE,approved=True)
+        if mode is not None:data['mode']=mode
+        path.write_text(json.dumps(data));path.chmod(0o600)
+    marker()
+    def session(req):
+        user=req.headers['cookie'].split('=',1)[1]
+        return httpx.Response(200,json={'authenticated':True,'user':user,'csrf':user+'-csrf'})
+    client=TestClient(create_app(root,SessionAuth('https://trinity.example.test',transport=httpx.MockTransport(session))))
+    def headers(user='udit'):
+        return {'Cookie':'__Host-trinity='+user,'Sec-Fetch-Site':'same-origin','Origin':'https://trinity.example.test',
+                'X-Trinity-CSRF':user+'-csrf','X-Trinity-Action':'executor-v1'}
+    return root,store,marker,client,headers
+
+def test_current_release_cannot_be_armed(account):
+    root,store,marker,client,headers=account
+    assert execution.LIVE_CNC_RELEASE is None and execution.LIVE_MTF_RELEASE is None
+    assert store.selected_live_release() is None
+    r=client.get(PREFIX+'/status',headers=headers())
+    assert r.status_code==200 and r.json()['execution_environment']=='TEST' and not r.json()['live_available']
+    r=client.post(PREFIX+'/execution-mode',headers=headers(),json={'environment':'LIVE','confirmed':True})
+    assert r.status_code==409 and store.selected_live_release() is None
+    store.set_live_release(RELEASE)
+    assert not execution.cnc_authorization(store)['enabled']
+
+def test_reviewed_gate_requires_separate_user_opt_in(account,monkeypatch):
+    root,store,marker,client,headers=account
+    monkeypatch.setattr(execution,'LIVE_CNC_RELEASE',RELEASE)
+    assert execution.cnc_authorization(store)['available'] and not execution.cnc_authorization(store)['enabled']
+    assert client.post(PREFIX+'/execution-mode',headers=headers(),json={'environment':'LIVE'}).status_code==409
+    before=TicketJournal(store).context()['settings_generation']
+    r=client.post(PREFIX+'/execution-mode',headers=headers(),json={'environment':'LIVE','confirmed':True})
+    assert r.status_code==200, r.text
+    assert r.json()['execution_environment']=='LIVE' and r.json()['live_enabled']
+    assert TicketJournal(store).context()['settings_generation']==before+1
+    assert AccountStore(root,'aman').selected_live_release() is None
+    r=client.post(PREFIX+'/execution-mode',headers=headers(),json={'environment':'TEST'})
+    assert r.status_code==200 and r.json()['execution_environment']=='TEST'
+    assert store.selected_live_release() is None and not execution.cnc_authorization(store)['enabled']
+    assert TicketJournal(store).context()['settings_generation']==before+2
+
+def test_automatic_requires_explicit_mode_review_and_new_opt_in(account,monkeypatch):
+    _,store,marker,_,_=account
+    monkeypatch.setattr(execution,'LIVE_CNC_RELEASE',RELEASE)
+    store.set_live_release(RELEASE)
+    assert execution.cnc_authorization(store)['enabled']
+    store.set_mode('Automatic')
+    assert store.selected_live_release() is None
+    assert not execution.cnc_authorization(store)['available']
+    marker('Automatic')
+    assert execution.cnc_authorization(store)['available'] and not execution.cnc_authorization(store)['enabled']
+    store.set_live_release(RELEASE)
+    assert execution.cnc_authorization(store)['enabled']
+    store.set_pause(True)
+    assert store.selected_live_release() is None and not execution.cnc_authorization(store)['enabled']
+    store.set_pause(False)
+    assert store.settings()['mode']=='Automatic' and not execution.cnc_authorization(store)['enabled']
+
+def test_identity_and_product_change_clear_live_selection(account,monkeypatch):
+    _,store,marker,_,_=account
+    monkeypatch.setattr(execution,'LIVE_CNC_RELEASE',RELEASE)
+    store.set_live_release(RELEASE)
+    store.save_credentials(b'{"client_id":"101","access_token":"renewed"}')
+    assert store.selected_live_release()==RELEASE
+    store.configure(product='MTF')
+    assert store.selected_live_release() is None and not execution.cnc_authorization(store)['enabled']
+    store.configure(product='CNC');store.set_live_release(RELEASE)
+    store.save_credentials(b'{"client_id":"other","access_token":"fixture"}')
+    assert store.selected_live_release() is None and not execution.cnc_authorization(store)['enabled']

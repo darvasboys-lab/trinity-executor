@@ -45,7 +45,7 @@ def test_html_templates_escape_and_truthfully_report_ack(ops_env):
     _,_,u,a=ops_env;sent=[];send=lambda chat,text:sent.append((chat,text));resolve=lambda user:'101' if user=='udit' else '202'
     plan=dict(user='udit',trade_date='2026-12-15',mode='Automatic',tickets=[dict(side='SELL',symbol='<bad&>',quantity=2,reference_cmp='100',order_type='MARKET',limit_price=None,state='PREVIEW',version='a')])
     assert u.ticket_message(plan,NOW,resolve=resolve,send=send,dry_run=True)
-    assert '[DRY RUN]' in sent[-1][1] and '&lt;bad&amp;&gt;' in sent[-1][1] and '<bad&>' not in sent[-1][1]
+    assert '[TEST MODE]' in sent[-1][1] and '&lt;bad&amp;&gt;' in sent[-1][1] and '<bad&>' not in sent[-1][1]
     r=dict(user='udit',side='SELL',symbol='ABC',mode='Automatic',quantity=2,filled=0,state='ACK',order_type='MARKET',limit_price=None,version='b',client_id='12345678',order_id='RAW-ORDER-ID')
     assert u.order_message(r,NOW,resolve=resolve,send=send,dry_run=True)
     msg=sent[-1][1];assert 'Order Submitted' in msg and 'Order Executed' not in msg and 'RAW-ORDER-ID' not in msg and '***5678' in msg and '12345678' not in msg

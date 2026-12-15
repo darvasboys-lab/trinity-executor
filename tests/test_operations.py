@@ -90,7 +90,7 @@ def test_t04_messages_and_dry_run_namespace(env):
     _,auth,u,a=env;calls=[];resolve=lambda user:pairing(auth,user);send=lambda c,t:calls.append((c,t))
     plan=dict(user='udit',trade_date='2026-12-15',mode='Manual Approval',tickets=[dict(side='SELL',symbol='ABC',quantity=100,limit_price='99.95',state='PREVIEW')])
     assert u.ticket_message(plan,NOW,resolve=resolve,send=send,dry_run=True)
-    assert 'DRY RUN' in calls[-1][1] and 'no approval or order' in calls[-1][1]
+    assert 'TEST MODE' in calls[-1][1] and 'no approval or order' in calls[-1][1]
     assert u.ticket_message(plan,NOW,resolve=resolve,send=send)
     event=dict(user='udit',symbol='ABC',order_ref='order1',filled=60,remaining=40,timestamp='2026-12-15T15:25:00+05:30',status='PARTIAL',cancel_state='NOT_REQUESTED')
     cutoff=NOW+timedelta(minutes=15)

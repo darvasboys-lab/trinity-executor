@@ -59,7 +59,7 @@ def test_three_sessions_restart_zero_real_calls(rehearsal,monkeypatch,tmp_path):
     assert len(a.orders())==1 and a.orders()[0]['filled']==0 and a.orders()[0]['state']=='CANCELLED'
     assert all(r['place_calls']==1 and r['cancel_calls']==1 for r in records(rehearsal,'udit','fixture')+records(rehearsal,'aman','fixture'))
     assert sum('SELL incomplete' in t for _,t in alerts)==3
-    assert all('DRY RUN' in text and (('Udit' in text and chat=='101') or ('Aman' in text and chat=='202')) for chat,text in alerts)
+    assert all('TEST MODE' in text and (('Udit' in text and chat=='101') or ('Aman' in text and chat=='202')) for chat,text in alerts)
     assert sentinel.read_bytes()==b'untouched' and not list(rehearsal.rglob('portfolio.sqlite3'))
 
 
