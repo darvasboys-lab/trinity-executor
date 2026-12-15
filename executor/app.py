@@ -1,4 +1,4 @@
-"""Phase 03: authenticated settings and Dhan connection test; no trading routes."""
+"""Phase 04: authenticated settings and read-only connectivity; no trading routes."""
 import json
 import os
 import sqlite3
@@ -81,7 +81,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None):
 
     @app.get('/healthz')
     def health():
-        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '03'}
+        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '04'}
 
     @app.get(PREFIX + '/status')
     def get_status(request: Request):

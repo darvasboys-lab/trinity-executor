@@ -2,7 +2,7 @@
 
 Independent execution companion for an actual equity portfolio. Manual Approval is the default; Automatic and Paused are saved preferences. CNC delivery first; MTF is a later extension. No paper trading or model portfolio dependency.
 
-**Phase 03 development.** The service exposes a loopback health endpoint and authenticated private settings with encrypted credentials. See [Phase 02](docs/PHASE_02.md). Read-only Dhan connectivity is implemented; see [Phase 03](docs/PHASE_03.md). It cannot submit trades or access account ledgers.
+**Phase 04 development.** The service exposes a loopback health endpoint and authenticated private settings with encrypted credentials. See [Phase 02](docs/PHASE_02.md). Read-only Dhan connectivity is implemented; see [Phase 03](docs/PHASE_03.md). Read-only actual portfolio signal planning is implemented; see [Phase 04](docs/PHASE_04.md). It cannot submit trades or write to existing account ledgers.
 
 ## Local development (Python 3.11)
 
