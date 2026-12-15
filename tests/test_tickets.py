@@ -1,0 +1,103 @@
+from copy import deepcopy
+from datetime import datetime,timedelta
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+import pytest
+from executor.instruments import Instrument,validate_tick_price
+from executor.strategy import STRATEGY
+from executor.tickets import Quote,prepare_tickets
+
+NOW=datetime(2026,12,15,15,10,tzinfo=ZoneInfo('Asia/Kolkata'))
+
+
+def inputs():
+    plan=dict(strategy=STRATEGY,signal_date='2026-12-14',trade_date='2026-12-15',ledger_revision=7,
+              cash_paise=70000000,funded=True,risk=dict(known=True,denominator=3),vacancies=2,
+              holdings=[dict(symbol='A',sector='Auto',quantity=2300,action='HOLD')],
+              buy_candidates=[dict(symbol='B',sector='IT'),dict(symbol='C',sector='Textile')])
+    inst={s:Instrument(s,i,Decimal('0.10')) for i,s in enumerate('ABC',1)}
+    quotes={s:Quote(i,'NSE_EQ','Dhan','1000',NOW-timedelta(seconds=2),NOW-timedelta(seconds=1)) for i,s in enumerate('ABC',1)}
+    return dict(plan=plan,user='udit',now=NOW,mode='Manual Approval',instruments=inst,quotes=quotes,
+                max_quote_age_seconds=5,eligible_strategy_cash_paise=70000000,eligible_broker_cash_paise=60000000,
+                reserved_buy_paise=0,open_buys={},open_sells=set(),verified_sellable={},
+                fee_reserve=lambda side,sid,q,p:1000+q*10)
+
+
+def test_t03_actual_equity_and_two_buy_reservations():
+    x=inputs();result=prepare_tickets(**x)
+    assert result['equity_paise']==300000000
+    assert result['eligible_buy_cash_paise']==60000000
+    assert result['preview_only'] is True
+    assert len(result['tickets'])==1
+    t=result['tickets'][0]
+    assert t['quantity']==596 and Decimal(t['limit_price'])==Decimal('1005')
+    assert t['quantity']*100500+t['fee_reserve_paise']<=60000000
+    assert result['remaining_buy_cash_paise']==60000000-t['quantity']*100500-t['fee_reserve_paise']
+    assert t['product']=='CNC' and t['side']=='BUY'
+
+
+def test_reduced_allocation_and_two_candidates_share_cash():
+    x=inputs();x['plan']['risk']['denominator']=6
+    result=prepare_tickets(**x);a,b=result['tickets']
+    assert a['quantity']*100500+a['fee_reserve_paise']<=50000000
+    assert sum(t['quantity']*100500+t['fee_reserve_paise'] for t in (a,b))<=60000000
+    assert b['quantity']<a['quantity']
+
+
+def test_t03_outstanding_reservation_and_ticket_version():
+    x=inputs();base=prepare_tickets(**x)['tickets'][0]
+    x['reserved_buy_paise']=10000000
+    t=prepare_tickets(**x)['tickets'][0]
+    assert t['quantity']<base['quantity'] and t['version']!=base['version']
+    assert prepare_tickets(**x)['tickets'][0]['version']==t['version']
+    x['open_buys']={'B':'IT'}
+    result=prepare_tickets(**x)
+    assert [t['symbol'] for t in result['tickets']]==['C']
+
+
+def test_t02_manual_protection_sell_independent_of_buy_cash():
+    x=inputs();x['plan']['holdings'][0].update(quantity=28,action='SELL')
+    x['verified_sellable']={'A':30};x['eligible_broker_cash_paise']=None
+    result=prepare_tickets(**x)
+    assert [(t['side'],t['quantity']) for t in result['tickets']]==[('SELL',28)]
+    assert result['eligible_buy_cash_paise'] is None
+    x['verified_sellable']={'A':20}
+    assert prepare_tickets(**x)['tickets'][0]['quantity']==20
+    x['open_sells']={'A'}
+    assert prepare_tickets(**x)['tickets']==[]
+
+
+@pytest.mark.parametrize('problem',['stale','receipt_only','yahoo','wrong_id','wrong_day','future'])
+def test_a07_reject_unverified_execution_quote(problem):
+    x=inputs();q=x['quotes']['B'];changes=dict(security_id=q.security_id,segment=q.segment,source=q.source,price=q.price,trade_at=q.trade_at,received_at=q.received_at)
+    if problem=='stale':changes['trade_at']=NOW-timedelta(seconds=10)
+    if problem=='receipt_only':changes['trade_at']=None
+    if problem=='yahoo':changes['source']='Yahoo'
+    if problem=='wrong_id':changes['security_id']=999
+    if problem=='wrong_day':changes['trade_at']=NOW-timedelta(days=1)
+    if problem=='future':changes['received_at']=NOW+timedelta(seconds=1)
+    x['quotes']['B']=Quote(**changes)
+    result=prepare_tickets(**x)
+    assert all(t['symbol']!='B' for t in result['tickets'])
+    assert 'B' in result['reasons']
+
+
+def test_missing_held_quote_prevents_buy_not_other_verified_sell():
+    x=inputs();x['quotes'].pop('A')
+    result=prepare_tickets(**x)
+    assert result['equity_paise'] is None and result['tickets']==[]
+
+
+def test_tick_serialization_and_pause():
+    x=inputs();q=x['quotes']['B'];x['quotes']['B']=Quote(q.security_id,q.segment,q.source,'1000.05',q.trade_at,q.received_at)
+    t=prepare_tickets(**x)['tickets'][0]
+    assert Decimal(t['limit_price'])==Decimal('1005.10')
+    assert validate_tick_price(t['limit_price'],Decimal('0.10'))==t['limit_price']
+    x['mode']='Paused';assert prepare_tickets(**x)['tickets']==[]
+
+
+@pytest.mark.parametrize('now',[NOW-timedelta(seconds=1),NOW.replace(hour=15,minute=25),NOW+timedelta(days=1)])
+def test_t06_reject_outside_ticket_window(now):
+    x=inputs();x['now']=now
+    with pytest.raises(ValueError,match='window'):prepare_tickets(**x)
