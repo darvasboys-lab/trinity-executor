@@ -1,8 +1,9 @@
-"""Phase 04: authenticated settings and read-only connectivity; no trading routes."""
+"""Phase 05: authenticated settings, private tickets and approval; no broker order routes."""
 import json
 import os
 import sqlite3
 from pathlib import Path
+from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
@@ -14,6 +15,7 @@ from . import __version__
 from .account_store import AccountStore
 from .auth import SessionAuth
 from .dhan import DhanError, test_connection
+from .tickets import TicketJournal, TicketConflict
 
 PREFIX = '/api/trinity-executor'
 
@@ -53,7 +55,12 @@ class Pause(BaseModel):
     paused: bool
 
 
-def create_app(root: Path | None = None, auth: SessionAuth | None = None):
+class Approval(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    version: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
+def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clock=lambda: datetime.now(timezone.utc)):
     app = FastAPI(title='Trinity Executor', version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware('http')
@@ -81,7 +88,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None):
 
     @app.get('/healthz')
     def health():
-        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '04'}
+        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '05'}
 
     @app.get(PREFIX + '/status')
     def get_status(request: Request):
@@ -114,6 +121,24 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None):
             return JSONResponse({'user': user, 'connected': False, **exc.details()}, status_code=503)
         except Exception:
             return JSONResponse({'user': user, 'connected': False, 'reason': 'private_settings_unavailable'}, status_code=503)
+
+    @app.get(PREFIX + '/plan')
+    def get_plan(request: Request):
+        user, store = account(request)
+        try:
+            return TicketJournal(store).view(clock())
+        except (OSError, ValueError, sqlite3.Error):
+            raise HTTPException(503, 'Private ticket plan unavailable') from None
+
+    @app.post(PREFIX + '/approve')
+    def approve(request: Request, body: Approval):
+        user, store = account(request, True)
+        try:
+            return TicketJournal(store).approve(body.version, clock())
+        except TicketConflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        except (OSError, ValueError, sqlite3.Error):
+            raise HTTPException(503, 'Private ticket approval unavailable') from None
 
     return app
 

@@ -2,7 +2,7 @@
 
 Independent execution companion for an actual equity portfolio. Manual Approval is the default; Automatic and Paused are saved preferences. CNC delivery first; MTF is a later extension. No paper trading or model portfolio dependency.
 
-**Phase 04 development.** The service exposes a loopback health endpoint and authenticated private settings with encrypted credentials. See [Phase 02](docs/PHASE_02.md). Read-only Dhan connectivity is implemented; see [Phase 03](docs/PHASE_03.md). Read-only actual portfolio signal planning is implemented; see [Phase 04](docs/PHASE_04.md). It cannot submit trades or write to existing account ledgers.
+**Phase 05 source milestone.** The service reuses the existing Trinity login, stores private per-account settings, reads Dhan account and verified actual-portfolio data, and prepares and persists CNC ticket previews and version-specific approvals. See [Phase 05](docs/PHASE_05.md). No broker order methods, trading scheduler or live deployment.
 
 ## Local development (Python 3.11)
 
@@ -23,5 +23,3 @@ Private runtime directories are optional in this foundation. To initialize them 
 ```
 
 The actual deployment specification and account configuration are maintained privately. Never commit credentials, tokens, database files, runtime data, deployment secrets, or proprietary strategy source. See [development roadmap](docs/DEVELOPMENT_PLAN.md).
-
-Temporary development location: the isolated executor branch of the dashboard repository. Do not merge into dashboard production. The nested GitHub Actions workflow is a template for the future standalone repository, not an active workflow in this temporary location. Move only this directory and its own history to the new repository.

@@ -168,3 +168,246 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
     return dict(user=user,trade_date=plan['trade_date'],equity_paise=equity,
                 eligible_buy_cash_paise=initial_available,remaining_buy_cash_paise=available,
                 tickets=tickets,reasons=reasons,preview_only=True)
+
+
+class TicketConflict(ValueError):
+    """Current ticket terms or settings changed; obtain a fresh preview."""
+
+
+class TicketJournal:
+    """One journal in the existing account SQLite file, no broker side effects."""
+
+    def __init__(self, store):
+        self.store = store
+        self.user = store.db.parent.name
+        if self.user not in ('udit', 'aman'):
+            raise ValueError('Unknown account')
+        with store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('''CREATE TABLE IF NOT EXISTS daily_plans (
+                user TEXT NOT NULL, session_date TEXT NOT NULL,
+                observed_at TEXT NOT NULL, settings_generation INTEGER NOT NULL,
+                ledger_revision INTEGER NOT NULL, body TEXT NOT NULL,
+                PRIMARY KEY(user, session_date))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS order_intents (
+                user TEXT NOT NULL, session_date TEXT NOT NULL,
+                side TEXT NOT NULL CHECK(side IN ('BUY','SELL')), symbol TEXT NOT NULL,
+                sequence INTEGER NOT NULL, version TEXT NOT NULL UNIQUE,
+                settings_generation INTEGER NOT NULL, body TEXT NOT NULL,
+                reserved_paise INTEGER NOT NULL CHECK(reserved_paise>=0),
+                state TEXT NOT NULL, approved_at TEXT,
+                PRIMARY KEY(user,session_date,side,symbol))''')
+
+    @staticmethod
+    def _settings(db):
+        return db.execute('SELECT mode, settings_generation FROM preferences WHERE id=1').fetchone()
+
+    def context(self):
+        with self.store._connection() as db:
+            mode, generation = self._settings(db)
+        return {'mode':mode, 'settings_generation':generation}
+
+    @staticmethod
+    def _clock(now):
+        if not aware(now):
+            raise ValueError('Explicit timezone required')
+        return now.astimezone(IST)
+
+    @staticmethod
+    def _window(now):
+        return time(15,10) <= now.time() < time(15,25)
+
+    def _view(self, db, now):
+        mode, generation = self._settings(db)
+        session = now.date().isoformat()
+        saved = db.execute('SELECT observed_at,settings_generation,body FROM daily_plans WHERE user=? AND session_date=?',
+                           (self.user,session)).fetchone()
+        base = {'user':self.user,'trade_date':session,'mode':mode,'preview_only':True,
+                'tickets':[], 'reserved_buy_paise':0, 'actionable':False}
+        if not saved:
+            return {**base,'reason':'No current ticket plan'}
+        stamp, old_generation, body = saved
+        plan = json.loads(body)
+        current = self._window(now) and generation==old_generation and mode!='Paused'
+        rows = db.execute('SELECT body,version,state,approved_at,reserved_paise,settings_generation FROM order_intents WHERE user=? AND session_date=? ORDER BY CASE side WHEN \'SELL\' THEN 0 ELSE 1 END,symbol',
+                          (self.user,session)).fetchall()
+        tickets=[]; reserved=0
+        for raw, version, state, approved_at, cost, epoch in rows:
+            if state not in ('PREVIEW','APPROVED'):
+                continue
+            valid = current and epoch==generation
+            tickets.append({**json.loads(raw),'version':version,'state':state if valid else 'EXPIRED',
+                            'approved_at':approved_at if valid else None})
+            if valid:
+                reserved+=cost
+        return {**plan,**base,'observed_at':stamp,'tickets':tickets,'reserved_buy_paise':reserved,
+                'actionable':current and mode=='Manual Approval' and bool(tickets),
+                'reason':None if current else 'Ticket window closed, paused or settings changed'}
+
+    def view(self, now):
+        now=self._clock(now)
+        with self.store._connection() as db:
+            db.execute('BEGIN')
+            return self._view(db,now)
+
+    def prepare(self, plan, *, now, observed_at, settings_generation, **inputs):
+        """Atomic replacement of unsubmitted batch; all inputs are trusted local evidence.
+
+        Fetch network/ledger inputs BEFORE this call. Fee callback is pure.
+        External reservations describe existing broker commitments, not this preview.
+        Repeated workers replace the same batch, never add another reservation.
+        Phase 06 will reconcile claimed/submitted rows; never replace those here.
+        """
+        import re
+        now=self._clock(now); observed_at=self._clock(observed_at)
+        if not self._window(now) or observed_at.date()!=now.date() or observed_at>now:
+            raise TicketConflict('No current ticket observation')
+        if (now-observed_at).total_seconds()>inputs['max_quote_age_seconds']:
+            raise TicketConflict('Ticket inputs too old')
+        session=now.date().isoformat(); stamp=observed_at.isoformat(timespec='microseconds')
+        revision=amount(plan['ledger_revision'])
+        with self.store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            mode,generation=self._settings(db)
+            if generation!=settings_generation:
+                raise TicketConflict('Settings changed; refresh ticket inputs')
+            old=db.execute('SELECT observed_at,settings_generation,ledger_revision FROM daily_plans WHERE user=? AND session_date=?',
+                           (self.user,session)).fetchone()
+            if old and (stamp<old[0] or revision<old[2]):
+                raise TicketConflict('Older ticket evidence')
+            if old and stamp==old[0]:
+                if generation!=old[1] or revision!=old[2]:
+                    raise TicketConflict('Refresh ticket evidence')
+                return self._view(db,now)
+            # No Phase 05 writer may erase an intent once Phase 06 claims it.
+            if db.execute("SELECT 1 FROM order_intents WHERE user=? AND state NOT IN ('PREVIEW','APPROVED','WITHDRAWN') LIMIT 1",(self.user,)).fetchone():
+                raise TicketConflict('Existing submission requires reconciliation')
+            result=prepare_tickets(plan,user=self.user,now=now,mode=mode,**inputs)
+            existing={(side,symbol):(sequence,version,epoch,json.loads(raw),state,approved)
+                      for side,symbol,sequence,version,epoch,raw,state,approved in db.execute(
+                          'SELECT side,symbol,sequence,version,settings_generation,body,state,approved_at FROM order_intents WHERE user=? AND session_date=?',(self.user,session))}
+            db.execute("UPDATE order_intents SET state='WITHDRAWN',approved_at=NULL,reserved_paise=0 WHERE user=? AND session_date=?",(self.user,session))
+            keys=set()
+            for ticket in result.pop('tickets'):
+                side,symbol=ticket['side'],ticket['symbol']
+                if not re.fullmatch(r'[A-Z0-9][A-Z0-9&._-]{0,39}',symbol) or (side,symbol) in keys:
+                    raise ValueError('Invalid or duplicate business symbol')
+                keys.add((side,symbol))
+                terms=ticket.pop('version')
+                ticket['terms_version']=terms
+                prev=existing.get((side,symbol))
+                same=prev and prev[2]==generation and prev[3]==ticket and prev[4] in ('PREVIEW','APPROVED')
+                seq=prev[0] if same else (prev[0]+1 if prev else 1)
+                version=prev[1] if same else sha256(f'{terms}:{generation}:{seq}'.encode()).hexdigest()
+                state,approved=(prev[4],prev[5]) if same else ('PREVIEW',None)
+                cost=ticket['quantity']*paise(ticket['limit_price'])+ticket['fee_reserve_paise'] if side=='BUY' else 0
+                db.execute('''INSERT INTO order_intents VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(user,session_date,side,symbol) DO UPDATE SET sequence=excluded.sequence,
+                    version=excluded.version,settings_generation=excluded.settings_generation,body=excluded.body,
+                    reserved_paise=excluded.reserved_paise,state=excluded.state,approved_at=excluded.approved_at''',
+                    (self.user,session,side,symbol,seq,version,generation,json.dumps(ticket,sort_keys=True),cost,state,approved))
+            db.execute('''INSERT INTO daily_plans VALUES (?,?,?,?,?,?) ON CONFLICT(user,session_date)
+                DO UPDATE SET observed_at=excluded.observed_at,settings_generation=excluded.settings_generation,
+                ledger_revision=excluded.ledger_revision,body=excluded.body''',
+                (self.user,session,stamp,generation,revision,json.dumps(result,sort_keys=True,allow_nan=False)))
+            return self._view(db,now)
+
+    def approve(self, version, now):
+        now=self._clock(now)
+        if not self._window(now):
+            raise TicketConflict('Ticket approval window closed')
+        with self.store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            mode,generation=self._settings(db)
+            if mode!='Manual Approval':
+                raise TicketConflict('Manual approval mode required')
+            row=db.execute('SELECT state,approved_at FROM order_intents WHERE user=? AND session_date=? AND version=? AND settings_generation=?',
+                           (self.user,now.date().isoformat(),version,generation)).fetchone()
+            if not row or row[0] not in ('PREVIEW','APPROVED'):
+                raise TicketConflict('Ticket changed or expired')
+            stamp=row[1] or now.isoformat(timespec='microseconds')
+            db.execute("UPDATE order_intents SET state='APPROVED',approved_at=? WHERE user=? AND version=?",(stamp,self.user,version))
+            return {'version':version,'state':'APPROVED','approved_at':stamp,'preview_only':True}
+
+
+def prepare_current(journal, active_app, accounts, *, collect_inputs, clock):
+    """Internal scheduled entry point. No browser-supplied data, no sends.
+
+    collect_inputs(user, plan) supplies verified Dhan/ownership/cash evidence
+    and observed_at, with no network activity inside the journal transaction.
+    Re-read the actual ledger/feed after collecting data; discard changed plan.
+    """
+    from .trinity_source import load_plan
+    context=journal.context()
+    before=journal._clock(clock())
+    if not journal._window(before):
+        raise TicketConflict('No current ticket window')
+    session=before.date().isoformat()
+    plan=load_plan(active_app,accounts,journal.user,session)
+    inputs=dict(collect_inputs(journal.user,plan))
+    if load_plan(active_app,accounts,journal.user,session)!=plan:
+        raise TicketConflict('Actual portfolio or verified signal changed')
+    return journal.prepare(plan,now=clock(),settings_generation=context['settings_generation'],**inputs)
+
+
+def normalize_dhan_quotes(snapshot, instruments, *, trade_timezone):
+    """Normalize full-quote evidence, never synthesize an exchange timestamp.
+
+    The timezone of Dhan's offset-less last_trade_time must be verified in
+    staging and explicitly configured by the operator. Missing rows stay missing.
+    """
+    if trade_timezone not in ('Asia/Kolkata','UTC'):
+        raise ValueError('Verified broker timestamp timezone required')
+    if snapshot.get('segment')!='NSE_EQ':
+        raise ValueError('Unexpected quote segment')
+    received=datetime.fromisoformat(snapshot['received_at'])
+    if not aware(received):
+        raise ValueError('Missing quote receipt offset')
+    rows=snapshot['quotes']; zone=ZoneInfo(trade_timezone)
+    out={}
+    for symbol,inst in instruments.items():
+        try:
+            row=rows[str(inst.security_id)]
+            stamp=datetime.strptime(row['last_trade_time'],'%d/%m/%Y %H:%M:%S').replace(tzinfo=zone)
+            price=Decimal(str(row['last_price']))
+            if price.is_finite() and price>0:
+                out[symbol]=Quote(inst.security_id,'NSE_EQ','Dhan',format(price,'f'),stamp,received)
+        except (KeyError,TypeError,ValueError,InvalidOperation):
+            continue
+    return out
+
+
+def prepare_dhan_current(journal, active_app, accounts, *, master, eligibility,
+                         fee_reserve, max_quote_age_seconds, trade_timezone, clock,
+                         reader_factory=None):
+    """Internal read-only preparation adapter. No production scheduling in Phase 05.
+
+    eligibility(user,plan,reader) is the trusted cash/ownership/commitment provider;
+    it must return eligible cash, verified sellable quantities and reservations.
+    The later ownership/order phases supply that provider; never use nominal
+    broker buying power or infer personal/strategy allocation from holdings.
+    The caller supplies a current verified instrument master and fee policy.
+    """
+    from .dhan import reader_for_account
+    from .instruments import resolve
+    factory=reader_factory or reader_for_account
+
+    def collect(user,plan):
+        reader=factory(journal.store)
+        eligible=dict(eligibility(user,plan,reader))
+        instruments={}
+        for item in [*plan['holdings'],*plan['buy_candidates']]:
+            symbol=item['symbol']
+            try:
+                instruments[symbol]=resolve(master,symbol)
+            except ValueError:
+                continue
+        ids=list(dict.fromkeys(i.security_id for i in instruments.values()))
+        quotes={}
+        if ids:
+            raw=reader.quote_snapshot(ids)
+            quotes=normalize_dhan_quotes(raw,instruments,trade_timezone=trade_timezone)
+        return dict(**eligible,instruments=instruments,quotes=quotes,fee_reserve=fee_reserve,
+                    observed_at=clock(),max_quote_age_seconds=max_quote_age_seconds)
+
+    return prepare_current(journal,active_app,accounts,collect_inputs=collect,clock=clock)

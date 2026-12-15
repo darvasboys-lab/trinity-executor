@@ -9,10 +9,10 @@ from executor.paths import initialize
 def test_health():
     response = TestClient(app).get('/healthz')
     assert response.status_code == 200
-    assert response.json() == {'service': 'trinity-executor', 'version': '0.4.0', 'status': 'ok', 'phase': '04'}
+    assert response.json() == {'service': 'trinity-executor', 'version': '0.5.0', 'status': 'ok', 'phase': '05'}
 
 
-@pytest.mark.parametrize('path', ['/api/trinity-executor/approve', '/orders', '/docs', '/openapi.json'])
+@pytest.mark.parametrize('path', ['/orders', '/docs', '/openapi.json'])
 def test_no_unimplemented_routes(path):
     client = TestClient(app)
     assert client.get(path).status_code == 404

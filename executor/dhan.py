@@ -306,6 +306,38 @@ class DhanReader:
         except (KeyError,TypeError):
             raise DhanError('quote_unavailable') from None
 
+    def quote_snapshot(self, ids):
+        """Read-only full quote; keep broker last-trade time separate from receipt."""
+        if not ids or len(ids)>1000 or any(type(i) is not int or i<=0 for i in ids):
+            raise DhanError('invalid_security_ids')
+        if not self._verified:
+            self.funds()
+        ids=list(dict.fromkeys(ids))
+        response=self._read('POST','/marketfeed/quote',{'NSE_EQ':ids})
+        received=datetime.now(timezone.utc).isoformat()
+        try:
+            if response['status']!='success':
+                raise DhanError('quote_unavailable')
+            rows=response['data']['NSE_EQ']
+            if not isinstance(rows,dict):
+                raise TypeError
+            # A missing/malformed instrument is omitted, not filled from another source.
+            out={}
+            for i in ids:
+                row=rows.get(str(i))
+                if not isinstance(row,dict):
+                    continue
+                try:
+                    value=number(row.get('last_price'))
+                    stamp=row.get('last_trade_time')
+                    if value>0 and isinstance(stamp,str) and stamp:
+                        out[str(i)]={'last_price':str(value),'last_trade_time':stamp}
+                except DhanError:
+                    continue
+            return {'segment':'NSE_EQ','quotes':out,'received_at':received}
+        except (KeyError,TypeError):
+            raise DhanError('quote_unavailable') from None
+
 
 def obtain_token(config, transport=None, *, now=None):
     """One token operation per call; no automatic retry of uncertain auth requests."""

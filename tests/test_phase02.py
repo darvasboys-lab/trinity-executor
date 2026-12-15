@@ -82,8 +82,9 @@ def test_pause_resumes_previous_mode(env):
 def test_no_session_no_trades(env):
     _,client=env
     assert client.get(PREFIX+'/status',headers={'Sec-Fetch-Site':'same-origin'}).status_code==401
-    for path in ('/approve','/plan'):
-        assert client.post(PREFIX+path,headers=headers(),json={}).status_code==404
+    assert client.get(PREFIX+'/plan',headers={'Sec-Fetch-Site':'same-origin'}).status_code==401
+    assert client.post(PREFIX+'/approve',headers={'Sec-Fetch-Site':'same-origin'},json={'version':'a'*64}).status_code!=200
+    assert client.post(PREFIX+'/orders',headers=headers(),json={}).status_code==404
 
 
 def test_key_loss_not_replaced(env):
