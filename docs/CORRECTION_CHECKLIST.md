@@ -11,8 +11,9 @@ Handover: 2026-12-14 IST. Supersedes earlier regression scope. Preserve Phase 00
 | 04 | `3662057` | User-reported 88 Python 3.11.18 tests; preserve source. |
 | 03 correction / 04 parity | `e2644ac` | Local 106 passed on Python 3.13.5; Node v22.16.0 original signal test PASS; five direct Python/JS cases included; HTTP smoke PASS. No production calls. Python 3.11.18 retest pending (not installed in this environment). |
 | 05 sizing core | `190df37` | 121 tests passed locally (15 new), original Node signal and HTTP smoke PASS. Pure ticket preview: actual equity, eligible cash, fees, in-batch reservations, ownership cap, quote age and exact tick/terms digest. Durable cross-worker reservations, approval persistence, production inputs and Python 3.11 VM retest pending. |
-| 05 completion | This commit | 132 tests passed, zero skips, original Node signal and HTTP smoke PASS, Python 3.13.5; 11 new durable ticket, API and read-only quote integration tests. Actual live broker inputs/ownership and Python 3.11 VM verification pending. |
-| 06–07 | Pending | Journal, claim/submit/reconcile, cutoff and alert, actual ownership/import, ledger retry. |
+| 05 completion | `18477cd` | 132 tests passed, zero skips, original Node signal and HTTP smoke PASS, Python 3.13.5; 11 new durable ticket, API and read-only quote integration tests. Actual live broker inputs/ownership and Python 3.11 VM verification pending. |
+| 06 | This commit | Offline source milestone: 161 tests passed (29 new), zero skips/failures; Node original and direct parity, HTTP smoke, compileall PASS. Durable claim, mock HTTP mutation contract, correlation reconciliation, fill dedup, cutoff/alerts and late fills. Live broker adapter, actual ledger sync and scheduled rehearsal pending. |
+| 07 | Next | Verified ownership/import, eligible CNC cash, actual ledger writes and local retry, charge correction, release reconciled reservations. |
 | 08–09 | Pending | Actual private UI/notification tests, timer/deadline/heartbeat, backup and restore, all 30 scenarios and scheduled zero-order DRY_RUN. |
 | 10–11 | Not authorized | Explicit per-user CNC approval only after release evidence; MTF remains Phase 11. |
 
@@ -28,32 +29,32 @@ Partial means relevant offline unit/subsystem tests passed, but the full accepta
 | A02 | 03/05 | Partial | Malformed funds and failed identity rejected, no stale funds. Pure sizing independently permits verified SELL with unknown BUY cash; real eligibility and runner pending. |
 | A03 | 03/08 | Partial | Encrypted per-user renewal, serialization and simultaneous independent reads. TOTP failure/recovery/restart and one owner event pending. |
 | A04 | 08/09 | Partial | Status and plan endpoints read local data; 15 repeated authenticated plan refreshes made zero broker calls in tests. Pending-order polling and live UI pending. |
-| A07 | 05/06 | Partial | Dhan full quote adapter and sizing reject missing trade time, stale, wrong-session, wrong-ID and Yahoo quotes. Broker timezone/actual quote semantics and execution recheck pending. |
-| A08 | 03/05/06 | Partial | Exact NSE EQ resolution, ambiguity and all four arithmetic tick fixtures passed. Ticket limit serialization checked; final broker request and current master pending. |
-| B01 | 06/07 | Pending | ACK with zero fills; no ledger change. |
-| B02 | 06 | Pending | Lost response after acceptance; restart and resolve existing attempt. |
-| B03 | 06 | Pending | Definitive rejection never resubmitted by polling. |
+| A07 | 05/06 | Partial | Fresh execution-time ticket recomputation tested, missing/stale/wrong-session quotes denied. Actual broker quote/time semantics pending. |
+| A08 | 03/05/06 | Partial | Four exact numeric JSON order tick fixtures and mock HTTP contract pass; real master/acceptance pending. |
+| B01 | 06/07 | Partial | Mock ACK with zero fills, zero fill rows; actual ledger bridge verification pending. |
+| B02 | 06/09 | Partial | Lost response, missing lookup then found after restart; one fake placement; scheduled entrypoint rehearsal pending. |
+| B03 | 06/09 | Partial | Explicit mock rejection terminal, no repeat; new session eligible; full runner rehearsal pending. |
 | C01 | 07 | Pending | Preserve personal lots and repeat import across restart. |
 | C02 | 07 | Pending | Sell only 28 strategy shares; preserve two personal shares. |
 | C03 | 07 | Pending | Signed CNC movement; no double subtraction. |
 | C05 | 03/07 | Partial | Valid empty holdings distinguished from malformed/failed responses; blocked/unsettled SELL checks pending. |
-| C06 | 07 | Pending | Concurrent fill deduplication and local ledger failure recovery. |
+| C06 | 06/07 | Partial | Concurrent fill observations persist once; ledger failure/retry pending. |
 | D01 | 08 | Pending | Scoped notification configuration during unresolved order. |
 | D02 | 09 | Pending | Expected runtime process, generation, authenticated readiness. |
-| D03 | 06/09 | Partial | Pause persists and invalidates prior ticket approvals/reservations; open-order tracking/cutoff after restart pending. |
+| D03 | 06/09 | Partial | Pause/restart open-order cutoff, pause after claim before send tested; actual scheduled runtime pending. |
 | D04 | 08/09 | Pending | Runner heartbeat goes stale while UI remains available. |
-| D05 | 08 | Pending | Private transport failure and notification-only retry. |
-| D06 | 06/08 | Partial | Concurrent ticket preparation and duplicate approval, foreign-user denial tested; single broker submission claim and Telegram denial pending. |
+| D05 | 06/08 | Partial | Mock notification failure does not block cancellation, retry not order replay; real private transport/idempotency pending. |
+| D06 | 06/08 | Partial | Concurrent claims one fake placement; foreign-user denial; actual scheduler/button and Telegram denial pending. |
 | D07 | 09 | Pending | Actual service-user startup errors and occupied port. |
 | D08 | 09 | Partial | Local dependency import and HTTP smoke passed on 3.13.5; exact 3.11 VM runtime pending. |
 | D09 | 09 | Pending | Isolated encrypted restore, timer, ownership and pending order reconciliation. |
-| T01 | 05/06 | Partial | Durable unique business intent, persisted version-specific approval, concurrent preparation, restart and stale-version rejection tested; pre/post-submit crash recovery pending Phase 06. |
+| T01 | 05/06 | Partial | Durable claim uniqueness, concurrent fake workers, pre/post-submit crash and same-correlation recovery pass; full scheduler rehearsal pending. |
 | T02 | 04/07 | Partial | Actual-only source, read-only account separation, purchase-close parity and SELL cap to actual strategy quantity; verified import/idempotency pending. |
-| T03 | 05/06 | Partial | Actual equity/cash/fees, durable atomic batch reservation, concurrent workers, versioned reapproval and pause tested offline; live cash/ownership and execution-time revalidation pending. |
-| T04 | 06/07/08 | Pending | 15:25 independent alert, 60/40/10/30 case, full fill/cancel timeout/restart. |
-| T05 | 04/06 | Partial | Latest verified ranking and next-session replacement; failed/partial/uncertain BUY journal pending. |
-| T06 | 04/09 | Partial | Verified session checks, stale feed, calendar gaps and ticket window rejection; IST midnight, year change and post-cutoff restart pending. |
-| T07 | 03/06/08 | Partial | Distinct route/identity/credential tests and peer survival; concurrent pending cancellation and private alert pending. |
+| T03 | 05/06 | Partial | Atomic reservations, reapproval, fresh execution-time recheck and pause tests pass; actual broker cash/ownership inputs pending. |
+| T04 | 06/07/08 | Partial | Fake 60/40/10/30 cutoff/restart, cancel timeout/rejection, complete fill/expiry, private callback before cancel; actual accounting and Telegram delivery pending. |
+| T05 | 04/06/07 | Partial | Failed BUY new-session preview, no same-day resend and unresolved order commitment; actual partial BUY ownership/accounting pending. |
+| T06 | 04/09 | Partial | Window rejection, overdue cutoff after next-morning restart tested; official calendar, IST midnight/year and scheduled proof pending. |
+| T07 | 03/06/08 | Partial | Independent fake account cutoff under peer read failure, foreign report rejected, isolated alerts; actual routes and private Telegram pending. |
 
 ## Release evidence (both accounts independently)
 

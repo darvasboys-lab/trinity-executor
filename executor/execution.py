@@ -1,0 +1,332 @@
+"""Phase 06 order lifecycle; injected offline broker only, no network wiring."""
+from datetime import time
+from hashlib import sha256
+import json
+
+from .tickets import TicketJournal, TicketConflict, paise, ticket_version, prepare_tickets
+from .instruments import validate_tick_price
+
+OPEN = ('CLAIMED', 'UNKNOWN', 'ACK', 'PARTIAL', 'CANCEL_PENDING')
+FINAL = ('FILLED', 'CANCELLED', 'EXPIRED', 'REJECTED')
+
+
+def payload(ticket, correlation, client_id, tick):
+    if ticket['product'] != 'CNC' or ticket['side'] not in ('BUY','SELL'):
+        raise ValueError('CNC only')
+    q=ticket['quantity']
+    if type(q) is not int or q<=0 or not client_id:
+        raise ValueError('Invalid order terms')
+    price=validate_tick_price(ticket['limit_price'],tick)
+    return dict(dhanClientId=client_id,correlationId=correlation,transactionType=ticket['side'],
+                exchangeSegment='NSE_EQ',productType='CNC',orderType='LIMIT',validity='DAY',
+                securityId=str(ticket['security_id']),quantity=q,price=price,afterMarketOrder=False)
+
+
+class ExecutionJournal(TicketJournal):
+    def __init__(self, store):
+        super().__init__(store)
+        with store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('''CREATE TABLE IF NOT EXISTS broker_orders (
+                user TEXT NOT NULL, version TEXT PRIMARY KEY, correlation TEXT NOT NULL UNIQUE,
+                client_id TEXT NOT NULL, order_id TEXT, filled INTEGER NOT NULL DEFAULT 0,
+                cancel_state TEXT NOT NULL DEFAULT 'NONE', alert_sent INTEGER NOT NULL DEFAULT 0,
+                alert_error INTEGER NOT NULL DEFAULT 0, reason TEXT,
+                UNIQUE(user,order_id))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS fills (
+                user TEXT NOT NULL, trade_ref TEXT NOT NULL, version TEXT NOT NULL,
+                quantity INTEGER NOT NULL, price_paise INTEGER NOT NULL, body TEXT NOT NULL,
+                PRIMARY KEY(user,trade_ref))''')
+
+    def claim(self, version, fresh, now, *, client_id, tick, eligible_cash, sellable):
+        """Trusted fresh ticket + eligibility from Phase 05/07; never browser input.
+
+        eligible_cash is the current eligible CNC cash BEFORE journal commitments.
+        fresh is an exact ticket recomputed from current verified signals and quotes.
+        No network call is performed inside this transaction.
+        """
+        now=self._clock(now)
+        if not time(15,20)<=now.time()<time(15,25):
+            raise TicketConflict('Outside submission window')
+        with self.store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            mode,generation=self._settings(db)
+            row=db.execute('SELECT body,state,settings_generation,reserved_paise FROM order_intents WHERE user=? AND session_date=? AND version=?',
+                           (self.user,now.date().isoformat(),version)).fetchone()
+            if not row or mode=='Paused' or row[2]!=generation:
+                raise TicketConflict('Expired or paused ticket')
+            body,state,_,cost=row; ticket=json.loads(body)
+            if state not in ('PREVIEW','APPROVED') or (mode=='Manual Approval' and state!='APPROVED'):
+                raise TicketConflict('Not approved or already claimed')
+            if mode not in ('Manual Approval','Automatic') or ticket['mode']!=mode:
+                raise TicketConflict('Mode changed')
+            if fresh.get('ledger_revision')!=ticket['ledger_revision'] or ticket_version(fresh)!=ticket['terms_version']:
+                raise TicketConflict('Material terms changed; refresh approval')
+            if db.execute("SELECT 1 FROM order_intents WHERE user=? AND symbol=? AND (state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING') OR (side='BUY' AND state IN ('FILLED','CANCELLED','EXPIRED') AND reserved_paise>0))",(self.user,ticket['symbol'])).fetchone():
+                raise TicketConflict('Outstanding order for symbol')
+            if ticket['side']=='SELL':
+                if type(sellable) is not int or sellable<ticket['quantity']:
+                    raise TicketConflict('Verified sellable ownership changed')
+            else:
+                committed=db.execute("SELECT COALESCE(SUM(reserved_paise),0) FROM order_intents WHERE user=? AND state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING','FILLED','CANCELLED','EXPIRED')",(self.user,)).fetchone()[0]
+                if type(eligible_cash) is not int or committed+cost>eligible_cash:
+                    raise TicketConflict('Eligible cash insufficient')
+            correlation='tm'+sha256(f"{self.user}:{ticket['trade_date']}:{ticket['side']}:{ticket['symbol']}".encode()).hexdigest()[:28]
+            request=payload(ticket,correlation,client_id,tick)
+            db.execute('INSERT INTO broker_orders(user,version,correlation,client_id) VALUES (?,?,?,?)',(self.user,version,correlation,client_id))
+            db.execute("UPDATE order_intents SET state='CLAIMED' WHERE user=? AND version=?",(self.user,version))
+            return request
+
+    def orders(self):
+        with self.store._connection() as db:
+            rows=db.execute('''SELECT i.version,i.body,i.state,b.correlation,b.client_id,b.order_id,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason
+                FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND b.user=?''',(self.user,self.user)).fetchall()
+        return [{**json.loads(body),'version':v,'state':s,'correlation':c,'client_id':cid,'order_id':oid,
+                 'filled':n,'cancel_state':cs,'alert_sent':bool(a),'alert_error':bool(e),'reason':r}
+                for v,body,s,c,cid,oid,n,cs,a,e,r in rows]
+
+    def acknowledge(self, version, order_id):
+        if not isinstance(order_id,str) or not order_id:
+            raise ValueError('Invalid acknowledgement')
+        with self.store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute('SELECT order_id FROM broker_orders WHERE user=? AND version=?',(self.user,version)).fetchone()
+            if not row or row[0] not in (None,order_id):
+                raise ValueError('Conflicting acknowledgement')
+            db.execute('UPDATE broker_orders SET order_id=? WHERE user=? AND version=?',(order_id,self.user,version))
+            db.execute("UPDATE order_intents SET state='ACK' WHERE user=? AND version=? AND state IN ('CLAIMED','UNKNOWN')",(self.user,version))
+
+    def preflight(self,version,now):
+        now=self._clock(now)
+        with self.store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            mode,generation=self._settings(db)
+            row=db.execute('SELECT body,state,settings_generation,session_date FROM order_intents WHERE user=? AND version=?',(self.user,version)).fetchone()
+            if not row or row[1]!='CLAIMED':return False
+            valid=(mode!='Paused' and json.loads(row[0])['mode']==mode and row[2]==generation and row[3]==now.date().isoformat() and time(15,20)<=now.time()<time(15,25))
+            if not valid:
+                db.execute("UPDATE order_intents SET state='NOT_SENT',reserved_paise=0 WHERE version=? AND user=?",(version,self.user))
+                db.execute("UPDATE broker_orders SET reason='Settings or window changed before send',cancel_state='NOT_NEEDED' WHERE version=? AND user=?",(version,self.user))
+            return valid
+
+    def note(self, version, reason):
+        with self.store._connection() as db:
+            db.execute('UPDATE broker_orders SET reason=? WHERE user=? AND version=?',(reason,self.user,version))
+
+    def reject(self, version):
+        # Only the adapter's definitive rejection evidence can take this path.
+        with self.store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute("UPDATE order_intents SET state='REJECTED',reserved_paise=0 WHERE user=? AND version=? AND state='CLAIMED'",(self.user,version))
+            db.execute("UPDATE broker_orders SET reason='Definite broker rejection',cancel_state='NOT_NEEDED' WHERE user=? AND version=?",(self.user,version))
+
+    def unknown(self, version):
+        with self.store._connection() as db:
+            db.execute("UPDATE order_intents SET state='UNKNOWN' WHERE user=? AND version=? AND state='CLAIMED'",(self.user,version))
+
+    def reconcile(self, version, report):
+        """Complete account-bound normalized order/trade observation; absence is inconclusive."""
+        if report is None:
+            self.unknown(version); self.note(version,'Order not found; prior state retained'); return
+        with self.store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute('''SELECT i.body,i.state,b.correlation,b.client_id,b.order_id,b.filled,b.cancel_state
+                FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND b.user=? AND i.version=?''',
+                (self.user,self.user,version)).fetchone()
+            if row is None: raise ValueError('Unknown order')
+            raw,state,corr,cid,oid,oldfilled,cancel=row; t=json.loads(raw)
+            expected=dict(client_id=cid,correlation=corr,security_id=t['security_id'],side=t['side'],quantity=t['quantity'])
+            if any(report.get(k)!=v for k,v in expected.items()) or not report.get('order_id') or oid not in (None,report['order_id']):
+                raise ValueError('Broker identity or order mismatch')
+            status=report['status']; filled=report['filled']; trades=report['trades']
+            if status not in ('OPEN',*FINAL) or type(filled) is not int or not oldfilled<=filled<=t['quantity'] or not isinstance(trades,list):
+                raise ValueError('Inconsistent broker observation')
+            if state in FINAL and status!=state:
+                raise ValueError('Terminal status cannot regress')
+            if (status=='FILLED')!=(filled==t['quantity']) or (status=='REJECTED' and filled):
+                raise ValueError('Inconsistent terminal quantity')
+            seen=set(); total=0
+            for trade in trades:
+                ref,q,p=trade['ref'],trade['quantity'],trade['price_paise']
+                if not isinstance(ref,str) or not ref or ref in seen or type(q) is not int or q<=0 or type(p) is not int or p<=0:
+                    raise ValueError('Invalid trade evidence')
+                if (t['side']=='BUY' and p>paise(t['limit_price'])) or (t['side']=='SELL' and p<paise(t['limit_price'])):
+                    raise ValueError('Trade outside limit')
+                seen.add(ref);total+=q
+                body=json.dumps(trade,sort_keys=True,allow_nan=False)
+                prior=db.execute('SELECT version,body FROM fills WHERE user=? AND trade_ref=?',(self.user,ref)).fetchone()
+                if prior and prior!=(version,body):raise ValueError('Conflicting execution reference')
+                db.execute('INSERT OR IGNORE INTO fills VALUES (?,?,?,?,?,?)',(self.user,ref,version,q,p,body))
+            if total!=filled or db.execute('SELECT COALESCE(SUM(quantity),0) FROM fills WHERE user=? AND version=?',(self.user,version)).fetchone()[0]!=filled:
+                raise ValueError('Incomplete trade evidence')
+            new=status if status in FINAL else ('CANCEL_PENDING' if cancel!='NONE' else ('PARTIAL' if filled else 'ACK'))
+            cs='CONFIRMED' if status=='CANCELLED' else ('EXPIRED' if status=='EXPIRED' else ('NOT_NEEDED' if status in ('FILLED','REJECTED') else cancel))
+            db.execute('UPDATE broker_orders SET order_id=?,filled=?,cancel_state=?,reason=NULL WHERE user=? AND version=?',(report['order_id'],filled,cs,self.user,version))
+            reserve=0 if new=='REJECTED' or (new in ('CANCELLED','EXPIRED') and not filled) or t['side']=='SELL' else filled*paise(t['limit_price'])+t['fee_reserve_paise'] if new in ('CANCELLED','EXPIRED') else None
+            db.execute('UPDATE order_intents SET state=?,reserved_paise=COALESCE(?,reserved_paise) WHERE user=? AND version=?',(new,reserve,self.user,version))
+
+    def cancel_claim(self, version):
+        with self.store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            changed=db.execute("UPDATE broker_orders SET cancel_state='REQUESTED' WHERE user=? AND version=? AND order_id IS NOT NULL AND cancel_state='NONE' AND EXISTS(SELECT 1 FROM order_intents WHERE version=? AND user=? AND state IN ('ACK','PARTIAL','UNKNOWN','CLAIMED'))",(self.user,version,version,self.user)).rowcount
+            if changed:db.execute("UPDATE order_intents SET state='CANCEL_PENDING' WHERE version=? AND user=?",(version,self.user))
+            return bool(changed)
+
+    def cancel_result(self,version,result):
+        if result not in ('ACKNOWLEDGED','UNKNOWN','REJECTED'):raise ValueError('Invalid cancellation result')
+        with self.store._connection() as db:
+            db.execute("UPDATE broker_orders SET cancel_state=? WHERE user=? AND version=? AND cancel_state='REQUESTED'",(result,self.user,version))
+
+    def alert_result(self,version,success):
+        with self.store._connection() as db:
+            db.execute('UPDATE broker_orders SET alert_sent=MAX(alert_sent,?),alert_error=? WHERE user=? AND version=?',(int(success),int(not success),self.user,version))
+
+
+class DefiniteRejection(Exception):
+    """Adapter reports an explicit rejection, not a transport error or timeout."""
+
+
+class OfflineExecutor:
+    """Injected fake-broker lifecycle for development; never wired to HTTP or jobs.
+
+    Broker contract: client_id, place(payload)->order ID, lookup(correlation)->
+    normalized complete report or None, cancel(order_id)->bool acknowledgement.
+    The fake transport must be explicitly injected. No live Dhan mutation adapter.
+    """
+    def __init__(self,journal,broker,notify,clock):
+        if broker.user != journal.user:
+            raise ValueError('Foreign account broker')
+        self.journal=journal;self.broker=broker;self.notify=notify;self.clock=clock
+
+    def submit(self,version,fresh,*,tick,eligible_cash=None,sellable=None):
+        j=self.journal
+        request=j.claim(version,fresh,self.clock(),client_id=self.broker.client_id,tick=tick,eligible_cash=eligible_cash,sellable=sellable)
+        # A crash after claim is ambiguous; reconcile only, never re-place.
+        if not j.preflight(version,self.clock()):return
+        try:oid=self.broker.place(request);j.acknowledge(version,oid)
+        except DefiniteRejection:j.reject(version)
+        except Exception:j.unknown(version);j.note(version,'Submission acceptance uncertain')
+
+    def poll(self):
+        j=self.journal
+        for row in j.orders():
+            if row['client_id']!=self.broker.client_id or row['state'] not in OPEN:continue
+            try:j.reconcile(row['version'],self.broker.lookup(row['correlation']))
+            except Exception:j.note(row['version'],'Broker observation unavailable or inconsistent')
+
+    def cutoff(self):
+        j=self.journal;now=j._clock(self.clock())
+        def due(row):
+            return row['trade_date']<now.date().isoformat() or (row['trade_date']==now.date().isoformat() and now.time()>=time(15,25))
+        # Refresh status before deciding; on a failed read use explicitly last-known fills.
+        # Never wait for cancellation response before issuing the alert.
+        if any(due(row) and row['state'] in OPEN for row in j.orders()):
+            self.poll()
+        for row in j.orders():
+            if not due(row) or row['client_id']!=self.broker.client_id or row['side']!='SELL' or row['filled']>=row['quantity'] or row['alert_sent'] or row['state']=='NOT_SENT':continue
+            event=dict(user=j.user,symbol=row['symbol'],order_ref=row['order_id'] or row['correlation'],filled=row['filled'],remaining=row['quantity']-row['filled'],timestamp=now.isoformat(),cancel_state='NOT_REQUESTED' if row['cancel_state']=='NONE' else row['cancel_state'],status=row['state'],warning='Last confirmed fills; do not overlap while cancellation unconfirmed.')
+            try:self.notify(j.user,event);j.alert_result(row['version'],True)
+            except Exception:j.alert_result(row['version'],False)
+        for row in j.orders():
+            if not due(row) or row['client_id']!=self.broker.client_id or row['state'] not in OPEN or not row['order_id']:continue
+            if not j.cancel_claim(row['version']):continue
+            try:result='ACKNOWLEDGED' if self.broker.cancel(row['order_id']) else 'REJECTED'
+            except Exception:result='UNKNOWN'
+            j.cancel_result(row['version'],result)
+
+    def submit_current(self,version,*,load_current,collect_inputs):
+        """Recompute approved terms from current trusted read-only evidence.
+
+        load_current(user, session) reuses the Phase 04 source. collect_inputs
+        has the Phase 05 signature and must exclude other orders' commitments.
+        A changed quote/quantity/ledger revision requires a fresh ticket.
+        """
+        j=self.journal;before=j._clock(self.clock());session=before.date().isoformat()
+        if not time(15,20)<=before.time()<time(15,25):
+            raise TicketConflict('Outside submission window')
+        saved=next((t for t in j.view(before)['tickets'] if t['version']==version),None)
+        if saved is None:raise TicketConflict('Ticket unavailable')
+        plan=load_current(j.user,session);inputs=dict(collect_inputs(j.user,plan))
+        observed=j._clock(inputs.pop('observed_at'));now=j._clock(self.clock())
+        if now.date()!=before.date() or observed.date()!=now.date() or not 0<=(now-observed).total_seconds()<=inputs['max_quote_age_seconds']:
+            raise TicketConflict('Execution evidence expired')
+        if load_current(j.user,session)!=plan:raise TicketConflict('Actual portfolio or signal changed')
+        # Keep external cash cap separate from journal reservations, to avoid double subtraction.
+        a,b=inputs['eligible_strategy_cash_paise'],inputs['eligible_broker_cash_paise']
+        eligible=max(0,min(plan['cash_paise'],a,b)-inputs['reserved_buy_paise']) if a is not None and b is not None else None
+        plan,inputs=j.execution_commitments(plan,inputs)
+        result=prepare_tickets(plan,user=j.user,mode=j.context()['mode'],now=now,**inputs)
+        fresh=next((t for t in result['tickets'] if (t['symbol'],t['side'])==(saved['symbol'],saved['side'])),None)
+        if fresh is None:raise TicketConflict('Current ticket no longer eligible')
+        self.submit(version,fresh,tick=inputs['instruments'][fresh['symbol']].tick_size,
+                    eligible_cash=eligible,sellable=inputs['verified_sellable'].get(fresh['symbol']))
+
+
+def order_json(request):
+    """Serialize the validated price as an exact JSON number, not a binary float."""
+    from decimal import Decimal
+    price=Decimal(request['price'])
+    if not price.is_finite() or price<=0:
+        raise ValueError('Invalid order price')
+    body=json.dumps({k:v for k,v in request.items() if k!='price'},separators=(',',':'),allow_nan=False)
+    return body[:-1]+',"price":'+format(price,'f')+'}'
+
+
+class DhanOrderFixtureAdapter:
+    """Dhan HTTP contract via MockTransport only. Never contacts a real broker.
+
+    Normalizes documented v2 order/trade responses. Phase 09/10 must verify
+    real response schemas, clock and route before enabling a live adapter.
+    """
+    def __init__(self,user,client_id,transport):
+        import httpx
+        if not isinstance(transport,httpx.MockTransport) or user not in ('udit','aman'):
+            raise ValueError('Offline MockTransport required')
+        self.user=user;self.client_id=client_id;self.transport=transport
+
+    def _call(self,method,path,body=None):
+        import httpx
+        with httpx.Client(transport=self.transport,trust_env=False,follow_redirects=False,timeout=5) as c:
+            return c.request(method,'https://api.dhan.co/v2'+path,headers={'access-token':'fixture-only','client-id':self.client_id,'Content-Type':'application/json'},content=body)
+
+    def place(self,request):
+        if request['dhanClientId']!=self.client_id:raise ValueError('Foreign account')
+        response=self._call('POST','/orders',order_json(request))
+        response.raise_for_status();data=response.json()
+        if data.get('orderStatus')=='REJECTED' and not data.get('orderId'):raise DefiniteRejection()
+        # An order ID, even when status says TRADED, is only acknowledgement.
+        return data['orderId']
+
+    @staticmethod
+    def _key(value):
+        import re
+        if not isinstance(value,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',value):raise ValueError('Invalid broker reference')
+        return value
+
+    def lookup(self,correlation):
+        corr=self._key(correlation);r=self._call('GET','/orders/external/'+corr)
+        if r.status_code==404:return None
+        r.raise_for_status();rows=r.json()
+        if isinstance(rows,dict):rows=[rows]
+        if rows==[]:return None
+        if not isinstance(rows,list) or len(rows)!=1:raise ValueError('Ambiguous correlation evidence')
+        row=rows[0];oid=self._key(row['orderId'])
+        if row['dhanClientId']!=self.client_id or row['correlationId']!=corr or row['exchangeSegment']!='NSE_EQ' or row['productType']!='CNC' or row['orderType']!='LIMIT' or row['validity']!='DAY':
+            raise ValueError('Foreign or inconsistent order')
+        status={'TRANSIT':'OPEN','PENDING':'OPEN','PART_TRADED':'OPEN','TRADED':'FILLED','CANCELLED':'CANCELLED','EXPIRED':'EXPIRED','REJECTED':'REJECTED'}[row['orderStatus']]
+        response=self._call('GET','/trades/'+oid);response.raise_for_status();trades=response.json()
+        if not isinstance(trades,list):raise ValueError('Unavailable trade list')
+        clean=[]
+        for t in trades:
+            if any(t[k]!=row[k] for k in ('dhanClientId','orderId','securityId','transactionType','exchangeSegment','productType','orderType')):
+                raise ValueError('Foreign trade evidence')
+            ref=self._key(t['exchangeTradeId']);exchange_order=self._key(t['exchangeOrderId'])
+            # Stable exchange execution identity; retain raw timestamp for Phase 07 validation.
+            clean.append(dict(ref=oid+':'+exchange_order+':'+ref,quantity=t['tradedQuantity'],price_paise=paise(t['tradedPrice']),exchange_time=t['exchangeTime']))
+        return dict(client_id=self.client_id,correlation=corr,order_id=oid,security_id=int(row['securityId']),side=row['transactionType'],quantity=row['quantity'],filled=row['filledQty'],status=status,trades=clean)
+
+    def cancel(self,order_id):
+        r=self._call('DELETE','/orders/'+self._key(order_id))
+        if r.status_code==202:return True
+        # Explicit non-success is not proof of order cancellation.
+        r.raise_for_status();return False

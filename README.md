@@ -2,7 +2,7 @@
 
 Independent execution companion for an actual equity portfolio. Manual Approval is the default; Automatic and Paused are saved preferences. CNC delivery first; MTF is a later extension. No paper trading or model portfolio dependency.
 
-**Phase 05 source milestone.** The service reuses the existing Trinity login, stores private per-account settings, reads Dhan account and verified actual-portfolio data, and prepares and persists CNC ticket previews and version-specific approvals. See [Phase 05](docs/PHASE_05.md). No broker order methods, trading scheduler or live deployment.
+**Phase 06 offline source milestone.** Private tickets, durable order claims, correlation reconciliation, fill deduplication and cutoff handling tested with fake broker/MockTransport only. See [Phase 06](docs/PHASE_06.md). No live broker mutation adapter, scheduler or deployment.
 
 ## Local development (Python 3.11)
 

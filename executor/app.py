@@ -1,4 +1,4 @@
-"""Phase 05: authenticated settings, private tickets and approval; no broker order routes."""
+"""Phase 06: authenticated local order status, settings and approval; no broker mutation routes."""
 import json
 import os
 import sqlite3
@@ -88,7 +88,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
 
     @app.get('/healthz')
     def health():
-        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '05'}
+        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '06'}
 
     @app.get(PREFIX + '/status')
     def get_status(request: Request):

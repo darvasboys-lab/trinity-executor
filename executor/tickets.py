@@ -224,6 +224,8 @@ class TicketJournal:
                            (self.user,session)).fetchone()
         base = {'user':self.user,'trade_date':session,'mode':mode,'preview_only':True,
                 'tickets':[], 'reserved_buy_paise':0, 'actionable':False}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='broker_orders'").fetchone():
+            base['orders']=[dict(version=v,symbol=json.loads(raw)['symbol'],side=json.loads(raw)['side'],quantity=json.loads(raw)['quantity'],state=state,order_ref=oid or corr,filled=n,cancel_state=cs,alert_sent=bool(a),alert_error=bool(e),reason=r) for v,raw,state,oid,corr,n,cs,a,e,r in db.execute("SELECT i.version,i.body,i.state,b.order_id,b.correlation,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND (i.session_date=? OR i.state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING'))",(self.user,session))]
         if not saved:
             return {**base,'reason':'No current ticket plan'}
         stamp, old_generation, body = saved
@@ -249,6 +251,33 @@ class TicketJournal:
         with self.store._connection() as db:
             db.execute('BEGIN')
             return self._view(db,now)
+
+    def _execution_commitments(self, db, plan, inputs):
+        """Combine external commitments with our durable journal, once.
+
+        Inputs describe external reservations only. Claim/fill reservations
+        remain until Phase 07 confirms accounting. Never replace a claimed row.
+        """
+        session=plan['trade_date'];inputs=dict(inputs);plan=dict(plan)
+        open_buys=dict(inputs['open_buys']);open_sells=set(inputs['open_sells'])
+        reserved=amount(inputs['reserved_buy_paise']);excluded=set()
+        for day,raw,state,cost in db.execute("SELECT session_date,body,state,reserved_paise FROM order_intents WHERE user=? AND state NOT IN ('PREVIEW','APPROVED','WITHDRAWN')",(self.user,)):
+            t=json.loads(raw);symbol=t['symbol'];side=t['side']
+            if day==session:excluded.add((side,symbol))
+            if state in ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING') or (side=='BUY' and state in ('FILLED','CANCELLED','EXPIRED') and cost>0):
+                if side=='BUY':open_buys[symbol]=t['sector']
+                else:open_sells.add(symbol)
+            if side=='BUY' and state in ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING','FILLED','CANCELLED','EXPIRED'):
+                reserved+=cost
+        plan['buy_candidates']=[c for c in plan['buy_candidates'] if ('BUY',c['symbol']) not in excluded]
+        open_sells.update(s for side,s in excluded if side=='SELL')
+        inputs.update(open_buys=open_buys,open_sells=open_sells,reserved_buy_paise=reserved)
+        return plan,inputs
+
+    def execution_commitments(self, plan, inputs):
+        with self.store._connection() as db:
+            db.execute('BEGIN')
+            return self._execution_commitments(db,plan,inputs)
 
     def prepare(self, plan, *, now, observed_at, settings_generation, **inputs):
         """Atomic replacement of unsubmitted batch; all inputs are trusted local evidence.
@@ -279,14 +308,12 @@ class TicketJournal:
                 if generation!=old[1] or revision!=old[2]:
                     raise TicketConflict('Refresh ticket evidence')
                 return self._view(db,now)
-            # No Phase 05 writer may erase an intent once Phase 06 claims it.
-            if db.execute("SELECT 1 FROM order_intents WHERE user=? AND state NOT IN ('PREVIEW','APPROVED','WITHDRAWN') LIMIT 1",(self.user,)).fetchone():
-                raise TicketConflict('Existing submission requires reconciliation')
+            plan,inputs=self._execution_commitments(db,plan,inputs)
             result=prepare_tickets(plan,user=self.user,now=now,mode=mode,**inputs)
             existing={(side,symbol):(sequence,version,epoch,json.loads(raw),state,approved)
                       for side,symbol,sequence,version,epoch,raw,state,approved in db.execute(
                           'SELECT side,symbol,sequence,version,settings_generation,body,state,approved_at FROM order_intents WHERE user=? AND session_date=?',(self.user,session))}
-            db.execute("UPDATE order_intents SET state='WITHDRAWN',approved_at=NULL,reserved_paise=0 WHERE user=? AND session_date=?",(self.user,session))
+            db.execute("UPDATE order_intents SET state='WITHDRAWN',approved_at=NULL,reserved_paise=0 WHERE user=? AND session_date=? AND state IN ('PREVIEW','APPROVED','WITHDRAWN')",(self.user,session))
             keys=set()
             for ticket in result.pop('tickets'):
                 side,symbol=ticket['side'],ticket['symbol']
@@ -304,7 +331,8 @@ class TicketJournal:
                 db.execute('''INSERT INTO order_intents VALUES (?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(user,session_date,side,symbol) DO UPDATE SET sequence=excluded.sequence,
                     version=excluded.version,settings_generation=excluded.settings_generation,body=excluded.body,
-                    reserved_paise=excluded.reserved_paise,state=excluded.state,approved_at=excluded.approved_at''',
+                    reserved_paise=excluded.reserved_paise,state=excluded.state,approved_at=excluded.approved_at
+                    WHERE order_intents.state IN ('PREVIEW','APPROVED','WITHDRAWN')''',
                     (self.user,session,side,symbol,seq,version,generation,json.dumps(ticket,sort_keys=True),cost,state,approved))
             db.execute('''INSERT INTO daily_plans VALUES (?,?,?,?,?,?) ON CONFLICT(user,session_date)
                 DO UPDATE SET observed_at=excluded.observed_at,settings_generation=excluded.settings_generation,

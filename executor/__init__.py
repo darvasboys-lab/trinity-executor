@@ -1,2 +1,2 @@
-"""Independent Trinity execution companion, Phase 05."""
-__version__ = '0.5.0'
+"""Independent Trinity execution companion, Phase 06."""
+__version__ = '0.6.0'
