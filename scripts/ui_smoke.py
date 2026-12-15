@@ -28,11 +28,11 @@ def main():
         browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH','/usr/bin/chromium'),headless=True,args=['--no-sandbox'])
         page=browser.new_page(viewport={'width':390,'height':844});page.route('**/*',route)
         errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
-        page.goto(BASE+'/executor/');page.get_by_text('UDIT · Manual Approval · CNC').wait_for();page.get_by_text('STALE',exact=True).wait_for()
+        page.goto(BASE+'/executor/');page.get_by_text('UDIT · Manual Approval · CNC').wait_for();page.get_by_text('Last report is old',exact=True).wait_for()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert page.locator('.tm-global a[aria-current="page"]').inner_text().strip()=='Executor'
         assert page.locator('.tm-global').evaluate("(e)=>getComputedStyle(e).position")=='fixed'
-        assert page.locator('#overview').get_by_text('Executor Status',exact=True).is_visible()
+        assert page.locator('#overview').get_by_text('Account status',exact=True).is_visible()
         assert 'Three Gems' not in page.locator('#overview').inner_text()
         page.get_by_role('button',name='Holdings',exact=True).click();page.get_by_text('Strategy 28 · Personal 2',exact=False).wait_for();assert page.locator('img').count()==0
         page.get_by_role('button',name='Tickets',exact=True).click();page.get_by_role('button',name='Approve',exact=True).click();page.get_by_text('Saved. No order submitted.').wait_for();page.wait_for_timeout(150)
@@ -51,7 +51,7 @@ def main():
         page.set_viewport_size({'width':1366,'height':768});assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         page.get_by_role('button',name='Setup',exact=True).click();page.get_by_role('button',name='Pause',exact=True).click();page.get_by_text('UDIT · Paused · CNC').wait_for()
         assert not any(path.endswith('/test-dhan') for _,path,_ in calls)
-        page.get_by_role('button',name='Test Dhan connection').click();page.get_by_text('egress_mismatch',exact=False).wait_for()
+        page.get_by_role('button',name='Test Dhan connection').click();page.get_by_text('Detected IP does not match the expected IP',exact=False).wait_for()
         context['foreign']=True;page.get_by_role('button',name='Refresh',exact=True).click();page.get_by_text('Private session unavailable').wait_for();assert page.locator('#holdingRows').inner_text()==''
         assert not errors,errors
         assert not any('/orders' in path for _,path,_ in calls)
