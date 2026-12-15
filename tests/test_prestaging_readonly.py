@@ -70,6 +70,6 @@ def test_phase09_private_notice_is_labelled(stores):
     _,u,_=stores;ops=Operations(u.store);sent=[]
     ops.settings_notice({'mode':'Paused'},{'mode':'Automatic'},SEND)
     ops.flush_notices(SEND,resolve=lambda _:'101',send=lambda _,text:sent.append(text),dry_run=True)
-    assert len(sent)==1 and sent[0].startswith('[DRY RUN] ')
+    assert len(sent)==1 and sent[0].startswith('[TEST MODE] ')
     ops.flush_notices(SEND,resolve=lambda _:'101',send=lambda _,text:sent.append(text),dry_run=True)
     assert len(sent)==1

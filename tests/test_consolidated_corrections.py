@@ -50,9 +50,13 @@ def test_manual_only_real_gate_and_egress_failure(tmp_path,monkeypatch):
     p.write_text(json.dumps(dict(phase=10,user='udit',client_id='101',route_sha256=route_fingerprint(s),release_sha='a'*64,approved=True)));p.chmod(0o600)
     assert not cnc_authorization(s)['enabled']
     monkeypatch.setattr(execution,'LIVE_CNC_RELEASE','a'*64)
+    assert cnc_authorization(s)['available'] and not cnc_authorization(s)['enabled']
+    s.set_live_release('a'*64)
     assert cnc_authorization(s)['enabled']
     s.set_mode('Automatic');assert not cnc_authorization(s)['enabled']
     s.set_mode('Manual Approval')
+    assert not cnc_authorization(s)['enabled']
+    s.set_live_release('a'*64)
     a=DhanLiveOrderAdapter(s)
     monkeypatch.setattr(AccountRoute,'observation',lambda *_: (_ for _ in ()).throw(DhanError('egress_mismatch')))
     monkeypatch.setattr(AccountRoute,'transport',lambda *_:pytest.fail('Broker transport must not be opened'))

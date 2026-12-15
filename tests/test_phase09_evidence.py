@@ -127,6 +127,6 @@ def test_private_rehearsal_cli_uses_only_paired_callback(monkeypatch,tmp_path,ca
     monkeypatch.setattr(sys,'argv',args);rehearse.main();rehearse.main()
     lines=capsys.readouterr().out.splitlines();report=json.loads(lines[-1])
     assert report['delivery']=='PRIVATE_REQUESTED' and len(sent)==2
-    assert all('DRY RUN' in text for _,text in sent)
+    assert all('TEST MODE' in text for _,text in sent)
     assert all(x['delivery_counts']=={'SENT':1} and x['real_broker_calls']==0 for x in report['accounts'])
     assert not list(root.rglob('portfolio.sqlite3'))

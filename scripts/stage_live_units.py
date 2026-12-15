@@ -51,7 +51,8 @@ def render_units(*, root, active_app, accounts, auth_dir, private_env, calendars
             name=f'trinity-executor-{job}.{kind}'
             content=(TEMPLATES/(name+'.example')).read_text()
             for token,value in values.items():content=content.replace(token,value)
-            if re.search(r'@[A-Z_]+@|\$TRINITY_[A-Z_]+',content):raise ValueError('Unresolved systemd template')
+            active_lines='\n'.join(line for line in content.splitlines() if not line.lstrip().startswith(('#',';')))
+            if re.search(r'@[A-Z_]+@|\$TRINITY_[A-Z_]+',active_lines):raise ValueError('Unresolved systemd template')
             units[name]=content
     return units
 
