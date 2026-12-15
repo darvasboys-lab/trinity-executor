@@ -498,10 +498,10 @@ def _ticket_card(plan,now,dry_run):
     c['sections'].append(('table','Tickets',['Side','Symbol × Qty','Order terms','State','Est. cost'],
                           [104,235,310,206,237],rows,'No eligible BUY or SELL tickets today'))
     c['sections'].append(('capital','Capital & allocation',[
-        ('Eligible Buy Budget',m(plan.get('eligible_buy_cash_paise')),'gold',
+        ('Eligible Budget',m(plan.get('eligible_buy_cash_paise')),'gold',
          'Target Capital '+m(plan.get('allocated_capital_paise'))+' · Reserved Cash '+m(plan.get('reserved_buy_paise'))),
         ('Verified CNC Cash',m(plan.get('broker_cash_cap_paise')),None,_cash_note(plan.get('available_trading_balance'),plan.get('broker_cash_cap_paise')))]))
-    caption=_caption(plan['user'],dry_run,'15:10 Ticket Preview',f"{len(plan['tickets'])} tickets · Eligible Buy Budget {m(plan.get('eligible_buy_cash_paise'))} · {plan['mode']}")
+    caption=_caption(plan['user'],dry_run,'15:10 Ticket Preview',f"{len(plan['tickets'])} tickets · Eligible Budget {m(plan.get('eligible_buy_cash_paise'))} · {plan['mode']}")
     return c,caption
 
 
@@ -545,7 +545,7 @@ def _closing_card(plan,now,dry_run,obs):
     holdings=obs.get('holdings')
     c['sections'].append(('holdings','Strategy Holdings',([f"{h['symbol']} × {h['quantity']}" for h in holdings] or ['None']) if holdings is not None else ['Not observed']))
     c['sections'].append(('capital','Capital & allocation',[
-        ('Eligible Buy Budget',m(plan.get('eligible_buy_cash_paise')),'gold',None),
+        ('Eligible Budget',m(plan.get('eligible_buy_cash_paise')),'gold',None),
         ('Verified CNC Cash',m((obs.get('funds') or {}).get('eligible_broker_cash_paise')),None,None)]))
     return c,_caption(plan['user'],dry_run,'15:30 Closing Report',f"{len(rows)} orders · Cash {cash}")
 
@@ -802,7 +802,7 @@ class Operations:
                 from .tickets import paise
                 line+=' · Est. '+self._money(t['quantity']*paise(t['limit_price'])+t.get('fee_reserve_paise',0))
             lines.append(line)
-        lines.append('Eligible Buy Budget: '+self._money(plan.get('eligible_buy_cash_paise'))+' · Reserved Cash: '+self._money(plan.get('reserved_buy_paise')))
+        lines.append('Eligible Budget: '+self._money(plan.get('eligible_buy_cash_paise'))+' · Reserved Cash: '+self._money(plan.get('reserved_buy_paise')))
         if not plan['tickets']:lines.append('No eligible BUY or SELL tickets today.')
         elif plan['mode']=='Automatic':lines.append('🟡 <b>Status: TEST Mode · automatic preparation only</b>' if dry_run else '🟢 <b>Status: Scheduled for Automatic Execution</b>')
         elif plan['mode']=='Manual Approval':lines.append('🟡 <b>Status: Awaiting Manual Approval</b>' if any(t['state']!='APPROVED' for t in plan['tickets']) else '🟢 <b>Status: Manual Approval Recorded</b>')
