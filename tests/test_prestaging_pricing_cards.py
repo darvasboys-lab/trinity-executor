@@ -62,6 +62,10 @@ def test_health_expiry_and_unknown_whitelist(ops_env):
     assert not result['expiry_through_next_session'] and 'REVIEW' in result['readiness']
     evidence['expiry_time']='2026-12-16T15:35:00+05:30'
     result=u.health_message(now,evidence=evidence,sessions={'2026-12-16'},master_ok=True)
+    assert result['expiry_through_next_session'] and 'VERIFIED CHECKS' in result['readiness']
+    assert result['broker_ip_registration_verified'] is None
+    evidence['broker_ip_registration_verified']=False
+    result=u.health_message(now,evidence=evidence,sessions={'2026-12-16'},master_ok=True)
     assert result['expiry_through_next_session'] and 'REVIEW' in result['readiness']
     assert u.view(now)['health']['readiness']==result['readiness']
 

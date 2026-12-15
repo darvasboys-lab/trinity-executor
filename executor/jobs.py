@@ -231,7 +231,13 @@ def render_royal_gold(card):
                 box(42,y,1116,h);x=54
                 for cell,w in zip(cells,widths):
                     value,tone=cell if isinstance(cell,tuple) else (cell,None)
-                    draw(x,y+10,value,w-12,23,colors.get(tone,ink),bool(tone));x+=w
+                    if tone:
+                        value,f=fit(value,w-28,21,True)
+                        pw=int(d.textlength(value,font=f))+18
+                        d.rounded_rectangle((x,y+5,x+pw,y+37),radius=13,fill=colors[tone])
+                        d.text((x+9,y+11),value,font=f,fill='#FFFFFF',anchor='lt')
+                    else:draw(x,y+10,value,w-12,23,ink)
+                    x+=w
                 if note:draw(54,y+39,note,1084,19,muted)
                 y+=h+4
             y+=9
@@ -248,6 +254,11 @@ def render_royal_gold(card):
                     draw(x+14,y+38,value,w-28,26,colors.get(tone,ink),True)
                 y+=h+8
             y+=6
+        elif kind=='advisory':
+            _,label,value=section
+            box(42,y,1116,72,outline=colors['amber'])
+            draw(58,y+10,label,1084,22,colors['amber'],True)
+            draw(58,y+37,value,1084,21,ink);y+=82
         elif kind=='note':
             _,label,value=section
             draw(42,y,label,1116,23,gold,True);y+=30
@@ -287,7 +298,7 @@ def _ticket_card(plan,now,dry_run):
     c=_card_base('15:10 TICKET PREVIEW',plan['user'],now,dry_run,product=plan.get('product','CNC'),
                  footer=str(plan['mode'])+' · Review preview only; no order submitted by this message.')
     adjusted=plan.get('adjustedSymbols',[])
-    if adjusted:c['sections'].append(('note','Adjusted-price advisory',', '.join(adjusted)+' · Verified feed accepted'))
+    if adjusted:c['sections'].append(('advisory','Adjusted-price advisory',', '.join(adjusted)+' · Verified feed accepted'))
     rows=[]
     for r in plan.get('recommendations',[]):
         cmp='₹'+str(r['reference_cmp']) if r.get('reference_cmp') is not None else 'Not observed'
@@ -331,7 +342,7 @@ def _health_card(user,now,dry_run,evidence,summary,matched,route_ok,ready,recove
         ('Dhan Auth',*auth),('TOTP Token Renewal',*renewal),('Account Identity',*identity),('Static Egress IP',*route),
         ('Token Expiration · '+('Valid past 15:35 IST' if through else 'Not verified'),expiry_label,'green' if through else 'amber'),
         ('Scrip Master',*master),('Broker Funds · not eligible CNC cash',funds,None),('Trading Mode',mode+' · '+product,None)]))
-    c['sections'].append(('note','Portal IP whitelist',portal_note))
+    c['sections'].append(('advisory' if portal_note!='Verified' else 'note','Portal IP whitelist',portal_note))
     return c,_caption(user,dry_run,'17:00 Dhan Health',result+' · Token valid till '+expiry_label)
 
 
@@ -340,7 +351,7 @@ def _closing_card(plan,now,dry_run,obs):
     c=_card_base('15:30 CLOSING REPORT',plan['user'],now,dry_run)
     rows=[]
     for r in plan.get('orders',[]):
-        rows.append(([(r['side'],'green' if r['side']=='BUY' else 'red'),r['symbol'],f"{r['filled']}/{r['quantity']}",r['state'],r['cancel_state']],None))
+        rows.append(([(r['side'],'green' if r['side']=='BUY' else 'red'),r['symbol'],f"{r['filled']}/{r['quantity']}",(r['state'],'green' if r['state']=='FILLED' else 'red' if r['state']=='REJECTED' else 'amber'),r['cancel_state']],None))
     c['sections'].append(('table','Orders',['Side','Symbol','Filled / Qty','State','Cancel State'],[130,245,200,245,272],rows,'No recorded orders'))
     a=plan.get('accounting');cash=m((obs.get('funds') or {}).get('eligible_strategy_cash_paise'))
     c['sections'].append(('tiles','Ledger summary',3,[

@@ -121,3 +121,36 @@ def test_photo_transport_contract():
         jobs.TelegramSender('123:fixture',httpx.MockTransport(lambda r:httpx.Response(400,json={'ok':False}))).send_photo('101',png,'fixture')
     with pytest.raises(jobs.DeliveryUnknown):
         jobs.TelegramSender('123:fixture',httpx.MockTransport(lambda r:httpx.Response(200,json={'ok':True,'result':{'chat':{'id':202,'type':'private'}}}))).send_photo('101',png,'fixture')
+
+
+def test_full_three_gems_card_is_deterministic():
+    p=plan()
+    p['recommendations']=[dict(p['recommendations'][0],symbol=s,sector=k)
+                          for s,k in [('INDPRUD','Insurance'),('GEM2','Automobile'),('GEM3','Pharmaceuticals')]]
+    p['tickets']=[dict(p['tickets'][0],symbol=s) for s in ('GEM1','GEM2','GEM3')]
+    card,caption=jobs._ticket_card(p,NOW,True)
+    png=jobs.render_royal_gold(card)
+    assert png==jobs.render_royal_gold(card)
+    assert_png(('photo','101',png,caption),True)
+
+@pytest.mark.parametrize('dry',[False,True])
+def test_verified_position_closed_photo(ops,dry):
+    send=Capture()
+    r=dict(order(),side='SELL',order_type='MARKET',exit_reason='EMA20')
+    execution=dict(filled=2,trade_value_paise=20000,position_closed=True,
+                   open_quantity=0,entry_price='90',gross_realized_paise=2000)
+    assert ops.order_message(r,NOW,resolve=lambda u:'101',send=send,dry_run=dry,execution=execution)
+    assert len(send.calls)==1
+    assert_png(send.calls[0],dry)
+    assert 'Position Closed' in send.calls[0][3]
+
+def test_critical_reapproval_and_cutoff_text_only(ops):
+    send=Capture()
+    old=dict(user='udit',symbol='ABC',side='BUY',quantity=10,limit_price='100',version='old')
+    new=dict(old,limit_price='103',quantity=9,version='new')
+    kw=dict(resolve=lambda u:'101',send=send,dry_run=True)
+    assert ops.reapproval_message(old,new,NOW,**kw)
+    ops.incomplete_sell(dict(user='udit',symbol='ABC',order_ref='order1',filled=6,remaining=4,
+                             timestamp=NOW.isoformat(),status='PARTIAL',cancel_state='NOT_REQUESTED'),NOW,**kw)
+    assert [c[0] for c in send.calls]==['text','text']
+    assert 'Order Ref: order1' in send.calls[1][2]
