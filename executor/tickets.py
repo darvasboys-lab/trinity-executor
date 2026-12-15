@@ -98,7 +98,8 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
                     eligible_strategy_cash_paise, eligible_broker_cash_paise,
                     reserved_buy_paise, open_buys, open_sells, verified_sellable, fee_reserve,
                     product='CNC', mtf_margin_bps=None, mtf_cash_cap_paise=None,
-                    mtf_sellable=None, mtf_fee_reserve=None, indicative_quotes=None):
+                    mtf_sellable=None, mtf_fee_reserve=None, indicative_quotes=None,
+                    allocated_capital_paise=None):
     """Consume a trusted Phase 04 plan and separately verified per-account inputs.
 
     Cash inputs are eligible CNC cash BEFORE the supplied open-order reservations;
@@ -120,7 +121,7 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
     held=plan['holdings'];cash=amount(plan['cash_paise']);reserved=amount(reserved_buy_paise)
     prices={};reasons={};tickets=[]
     symbols={h['symbol'] for h in held};sectors={h['sector'].casefold() for h in held}
-    for item in [*held,*plan['buy_candidates']]:
+    for item in [*held,*plan.get('recommendation_candidates',plan['buy_candidates'])]:
         s=item['symbol']
         try:
             inst=instruments[s]
@@ -143,6 +144,12 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
         available=min(available,amount(mtf_cash_cap_paise)) if available is not None and mtf_cash_cap_paise is not None and callable(mtf_fee_reserve) else None
         verified_sellable=mtf_sellable or {}  # never use CNC delivery for MTF SELL
         if callable(mtf_fee_reserve):fee_reserve=mtf_fee_reserve
+    # A saved allocation is an intended budget, not a ledger deposit. Limit
+    # additional BUY exposure by marked strategy holdings and commitments.
+    allocation=None if allocated_capital_paise is None else amount(allocated_capital_paise)
+    sizing_equity=equity if allocation is None or equity is None else min(equity,allocation)
+    if allocation is not None and available is not None and equity is not None:
+        available=min(available,max(0,allocation-(equity-cash)-reserved))
     initial_available=available
 
     def make(item,side,quantity,limit,fee):
@@ -200,15 +207,25 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
                 margin=(mtf_margin_bps or {}).get(s)
                 if type(margin) is not int or not 0<margin<=10000:
                     reasons[s]='Verified MTF scrip eligibility/margin unavailable';continue
-            if (not plan['funded'] or not plan['risk']['known'] or denominator not in (3,6)
-                    or equity is None or available is None or s not in prices):
-                reasons[s]='Verified equity, eligible cash, risk or quote unavailable'
-                continue
+            if not plan['funded']:
+                reasons[s]='Awaiting actual portfolio funding';continue
+            if not plan['risk']['known'] or denominator not in (3,6):
+                reasons[s]='Verified sizing risk unavailable';continue
+            if cash==0:
+                reasons[s]='Actual strategy cash is zero';continue
+            if available is None:
+                reasons[s]='Verified eligible cash unavailable';continue
+            if available==0:
+                reasons[s]='Insufficient eligible cash or configured allocation after reservations';continue
+            if s not in prices:
+                reasons.setdefault(s,'Verified executable quote unavailable');continue
+            if equity is None:
+                reasons[s]='Verified equity unavailable';continue
             try:limit=limit_for(s,'BUY')
             except (ValueError,InvalidOperation):
                 reasons[s]='Invalid upper circuit or limit evidence';continue
             p=paise(limit);sid=instruments[s].security_id
-            budget=min(equity//denominator,available)
+            budget=min(sizing_equity//denominator,available)
             q=affordable(budget,p,lambda n:fee_reserve('BUY',sid,n,p))
             if not q:
                 reasons[s]='Insufficient eligible cash after fees/reservations'
@@ -222,9 +239,23 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
         reasons['account']='Paused; no new tickets'
     if not plan['funded'] and not held and mode!='Paused':
         reasons['account']='Awaiting capital — no real portfolio funding; no orders'
-    return dict(user=user,trade_date=plan['trade_date'],equity_paise=equity,
-                eligible_buy_cash_paise=initial_available,remaining_buy_cash_paise=available,
-                tickets=tickets,reasons=reasons,preview_only=True)
+    # Display decisions separately from order intents. Zero quantity never
+    # creates a ticket or approval. A missing/stale price is not a live CMP.
+    by_symbol={t['symbol']:t for t in tickets if t['side']=='BUY'}
+    denominator=plan['risk'].get('denominator')
+    intended=allocation if allocation is not None else equity
+    recommendations=[]
+    for c in plan.get('recommendation_candidates',plan['buy_candidates']):
+        s=c['symbol'];t=by_symbol.get(s);q=quotes.get(s)
+        recommendations.append(dict(symbol=s,sector=c['sector'],priority=c.get('priority'),
+            action='BUY',reference_cmp=format(prices[s],'f') if s in prices else None,
+            quote_source=q.source if s in prices and q is not None else None,
+            intended_allocation_paise=intended//denominator if intended is not None and denominator in (3,6) and plan['risk']['known'] else None,
+            quantity=t['quantity'] if t else 0,
+            reason=None if t else ('Paused' if mode=='Paused' else reasons.get(s,'Already processed or committed this session'))))
+    return dict(user=user,trade_date=plan['trade_date'],signal_date=plan['signal_date'],equity_paise=equity,
+                allocated_capital_paise=allocation,eligible_buy_cash_paise=initial_available,remaining_buy_cash_paise=available,
+                recommendations=recommendations,tickets=tickets,reasons=reasons,preview_only=True)
 
 
 class TicketConflict(ValueError):
@@ -306,7 +337,14 @@ class TicketJournal:
                             'approved_at':approved_at if valid else None})
             if valid:
                 reserved+=cost
-        return {**plan,**base,'observed_at':stamp,'tickets':tickets,'reserved_buy_paise':reserved,
+        # Display the durable ticket quantity, including retained approvals.
+        current_buy={t['symbol']:t for t in tickets if t['side']=='BUY' and t['state'] in ('PREVIEW','APPROVED')}
+        recs=[]
+        for rec in plan.get('recommendations',[]):
+            t=current_buy.get(rec['symbol'])
+            recs.append({**rec,'quantity':t['quantity'] if t else 0,
+                         'reason':None if t else rec.get('reason') or ('Ticket window closed or settings changed' if not current else 'No current unsubmitted ticket')})
+        return {**plan,**base,'recommendations':recs,'observed_at':stamp,'tickets':tickets,'reserved_buy_paise':reserved,
                 'actionable':current and mode=='Manual Approval' and product=='CNC' and bool(tickets),
                 'reason':None if current else 'Ticket window closed, paused or settings changed'}
 
@@ -335,6 +373,7 @@ class TicketJournal:
                 reserved+=cost
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owned_lots'").fetchone():
             open_sells.update(s for (s,) in db.execute("SELECT DISTINCT i.symbol FROM fills f JOIN order_intents i ON f.version=i.version AND f.user=i.user LEFT JOIN owned_lots l ON f.user=l.user AND f.trade_ref=l.trade_ref WHERE f.user=? AND i.side='SELL' AND (l.synced IS NULL OR l.synced=0)",(self.user,)))
+        plan['recommendation_candidates']=list(plan['buy_candidates'])
         plan['buy_candidates']=[c for c in plan['buy_candidates'] if ('BUY',c['symbol']) not in excluded]
         open_sells.update(s for side,s in excluded if side=='SELL')
         inputs.update(open_buys=open_buys,open_sells=open_sells,reserved_buy_paise=reserved)
@@ -376,7 +415,9 @@ class TicketJournal:
                 return self._view(db,now)
             plan,inputs=self._execution_commitments(db,plan,inputs)
             product=db.execute('SELECT product_mode FROM preferences WHERE id=1').fetchone()[0]
-            result=prepare_tickets(plan,user=self.user,now=now,mode=mode,product=product,**inputs)
+            allocation=db.execute('SELECT capital_paise FROM preferences WHERE id=1').fetchone()[0]
+            result=prepare_tickets(plan,user=self.user,now=now,mode=mode,product=product,
+                                   allocated_capital_paise=allocation,**inputs)
             existing={(side,symbol):(sequence,version,epoch,json.loads(raw),state,approved)
                       for side,symbol,sequence,version,epoch,raw,state,approved in db.execute(
                           'SELECT side,symbol,sequence,version,settings_generation,body,state,approved_at FROM order_intents WHERE user=? AND session_date=?',(self.user,session))}

@@ -111,7 +111,9 @@ def test_missing_holding_history_waits_not_guesses():
 def test_only_actual_cash_and_funding_used():
     args=fixture(held=[]);args[0]['cash']=0;args[0]['funded']=None
     args[0]['model_equity']=100000000
-    assert build_plan(*args)['buy_candidates']==[]
+    empty=build_plan(*args)
+    assert [x['symbol'] for x in empty['buy_candidates']]==['A','C','D']
+    assert empty['funded'] is False and empty['cash_paise']==0 and empty['equity_at_signal_prices_paise']==0
     args[0]['cash']=10000;args[0]['funded']=DAYS[0]
     assert build_plan(*args)['equity_at_signal_prices_paise']==10000
     assert [x['symbol'] for x in build_plan(*args)['buy_candidates']]==['A','C','D']
@@ -145,7 +147,8 @@ def test_today_purchase_is_not_given_a_guessed_entry():
 def test_missing_risk_history_does_not_guess_sizing():
     args=fixture(sold=[dict(symbol='Z',bought=DAYS[0],date=DAYS[1],netPnl=None)])
     p=build_plan(*args)
-    assert p['risk']['known'] is False and not p['buy_candidates']
+    assert p['risk']['known'] is False and [x['symbol'] for x in p['buy_candidates']]==['C','D']
+    assert all(x['allocation_denominator'] is None for x in p['buy_candidates'])
     assert p['holdings'][0]['action']=='HOLD'
 
 

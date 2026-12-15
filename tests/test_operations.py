@@ -261,3 +261,17 @@ def test_shared_group_override_never_sends_or_falls_back(env,monkeypatch):
             resolve=lambda user:pairing(auth,user),send=lambda *args:calls.append(args))
         assert ops.view(NOW)['telegram']['deliveries'][0]['state']=='PAIRING_UNAVAILABLE'
     assert calls==[]
+
+
+def test_unfunded_three_gems_telegram_message(env):
+    _,auth,u,_=env;calls=[]
+    plan=dict(user='udit',trade_date='2026-12-15',signal_date='2026-12-14',mode='Manual Approval',product='CNC',
+              allocated_capital_paise=2000000,eligible_buy_cash_paise=0,tickets=[],reserved_buy_paise=0,
+              recommendations=[dict(symbol=s,sector=k,reference_cmp='1000',intended_allocation_paise=666666,
+                                    quantity=0,reason='Awaiting actual portfolio funding')
+                               for s,k in [('GEM1','Auto'),('GEM2','IT'),('GEM3','Pharma')]])
+    assert u.ticket_message(plan,NOW,resolve=lambda user:pairing(auth,user),send=lambda c,t:calls.append(t),dry_run=True)
+    message=calls[0]
+    assert 'Three Gems' in message and all(s in message for s in ('GEM1','GEM2','GEM3'))
+    assert '₹20,000.00' in message and message.count('Qty 0')==3 and '₹6,666.66' in message
+    assert 'Awaiting actual portfolio funding' in message and 'No eligible BUY or SELL tickets' in message

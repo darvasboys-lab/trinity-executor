@@ -116,3 +116,37 @@ def test_offline_mtf_requires_explicit_margin_and_excludes_collateral():
     assert all(r['side']!='SELL' for r in prepare_tickets(**x)['tickets'])
     x['mtf_sellable']={'A':10}
     assert any(r['side']=='SELL' and r['quantity']==10 for r in prepare_tickets(**x)['tickets'])
+
+
+def test_three_gems_visible_without_funding_or_order_intents():
+    x=inputs();p=x['plan']
+    p.update(funded=False,cash_paise=0,holdings=[],vacancies=3,
+             buy_candidates=[dict(symbol=s,sector=k) for s,k in [('A','Auto'),('B','IT'),('C','Textile')]])
+    x.update(allocated_capital_paise=2000000,eligible_strategy_cash_paise=0,eligible_broker_cash_paise=0)
+    r=prepare_tickets(**x)
+    assert r['tickets']==[] and r['eligible_buy_cash_paise']==0
+    assert [v['symbol'] for v in r['recommendations']]==['A','B','C']
+    assert all(v['quantity']==0 and v['reference_cmp']=='1000' and
+               v['intended_allocation_paise']==666666 and 'funding' in v['reason'] for v in r['recommendations'])
+
+
+def test_configured_budget_caps_real_buy_sizing_not_funding():
+    x=inputs();p=x['plan'];p.update(holdings=[],vacancies=3,cash_paise=3000000)
+    x.update(allocated_capital_paise=2000000,eligible_strategy_cash_paise=3000000,eligible_broker_cash_paise=3000000)
+    r=prepare_tickets(**x)
+    assert r['eligible_buy_cash_paise']==2000000
+    assert len(r['tickets'])==2
+    assert all(t['quantity']*102000+t['fee_reserve_paise']<=666666 for t in r['tickets'])
+    assert all(v['quantity']>0 for v in r['recommendations'])
+    x['eligible_broker_cash_paise']=0
+    r=prepare_tickets(**x)
+    assert r['tickets']==[] and all(v['quantity']==0 for v in r['recommendations'])
+
+
+def test_missing_quote_and_unknown_risk_visible_but_never_ordered():
+    x=inputs();x['quotes'].pop('B');r=prepare_tickets(**x)
+    b=r['recommendations'][0]
+    assert b['symbol']=='B' and b['reference_cmp'] is None and b['quantity']==0 and 'quote' in b['reason']
+    x['plan']['risk']={'known':False,'denominator':None}
+    r=prepare_tickets(**x)
+    assert not r['tickets'] and all(v['quantity']==0 and v['intended_allocation_paise'] is None for v in r['recommendations'])

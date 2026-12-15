@@ -158,17 +158,18 @@ def build_plan(snapshot, panel, status, archive, trade_day, is_session):
     equity=None
     if all(h['symbol'] in marks for h in held):
         equity=cash+sum(h['quantity']*int((Decimal(str(marks[h['symbol']][0]))*100).to_integral_value(rounding=ROUND_HALF_UP)) for h in held)
+    # The verified TM V2.0 ranking is the recommendation source. Funding,
+    # cash, marks for existing holdings and sizing risk gate orders, not picks.
     candidates=[]
-    if snapshot.get('funded') and risk['known'] and cash>0 and equity is not None:
-        for row in ranked:
-            if len(candidates)>=vacancies:
-                break
-            s,sector=row['symbol'],row['sector']
-            if s in symbols or s in excluded or sector.casefold() in sectors:
-                continue
-            candidates.append({'symbol':s,'sector':sector,'priority':row['priority'],'action':'BUY',
-                               'allocation_denominator':risk['denominator']})
-            symbols.add(s);sectors.add(sector.casefold())
+    for row in ranked:
+        if len(candidates)>=vacancies:
+            break
+        s,sector=row['symbol'],row['sector']
+        if s in symbols or s in excluded or sector.casefold() in sectors:
+            continue
+        candidates.append({'symbol':s,'sector':sector,'priority':row['priority'],'action':'BUY',
+                           'allocation_denominator':risk['denominator']})
+        symbols.add(s);sectors.add(sector.casefold())
     return {'strategy':STRATEGY,'signal_date':prior,'trade_date':trade_day,'ledger_revision':snapshot.get('revision'),
             'cash_paise':cash,'equity_at_signal_prices_paise':equity,'risk':risk,'vacancies':vacancies,
             'holdings':decisions,'buy_candidates':candidates,'funded':bool(snapshot.get('funded'))}

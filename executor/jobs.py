@@ -325,6 +325,15 @@ class Operations:
         user=escape(self.user.capitalize());mode=escape(plan['mode']);at=now.astimezone(IST)
         lines=[self._header(f'📋 <b>TRINITY EXECUTOR — 15:10 Ticket Preview ({user})</b>',dry_run),
                '📊 <b>Trade Details</b>',f"Session {at.strftime('%d %b %Y')} | {escape(plan.get('product','CNC'))}"]
+        recommendations=plan.get('recommendations',[])
+        if recommendations:
+            lines.append('💎 <b>Three Gems — BUY recommendations</b> · signal '+escape(str(plan.get('signal_date') or 'Not observed')))
+            for r in recommendations:
+                cmp='₹'+escape(str(r['reference_cmp'])) if r.get('reference_cmp') is not None else 'Not observed'
+                lines.append(f"<b>{escape(r['symbol'])}</b> · {escape(r['sector'])} · CMP {cmp} · Intended {self._money(r.get('intended_allocation_paise'))} · Qty {r['quantity']}")
+                if r.get('reason'):lines.append('↳ '+escape(r['reason']))
+        if 'allocated_capital_paise' in plan:
+            lines.append('Configured allocation: '+self._money(plan['allocated_capital_paise']))
         for t in plan['tickets']:
             line=f"{escape(t['side'])} {escape(t['symbol'])} × {escape(str(t['quantity']))} · <b>{escape(t.get('product','CNC'))}</b> · {self._order_type(t)} · {escape(t['state'])}"
             if t['side']=='BUY' and t.get('limit_price'):
@@ -338,7 +347,7 @@ class Operations:
         else:lines.append('⏸ <b>Status: Paused</b>')
         lines.append(f"⚙️ Mode: {mode} · 🕒 Preview Generated: {at.strftime('%H:%M:%S')} IST")
         lines.append('Verification only — no approval or order.' if dry_run else 'Review current version in Royal Gold. No order submitted by this message.')
-        batch=sha256(json.dumps({'mode':plan['mode'],'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','reference_cmp','order_type','state')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
+        batch=sha256(json.dumps({'mode':plan['mode'],'recommendations':recommendations,'allocation':plan.get('allocated_capital_paise'),'eligible_cash':plan.get('eligible_buy_cash_paise'),'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','reference_cmp','order_type','state')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
         return self.deliver(('dry:' if dry_run else '')+'ticket:'+plan['trade_date']+':'+batch,'\n'.join(lines),now,resolve=resolve,send=send,html=True)
 
     def reapproval_message(self,old,new,now,*,resolve,send,dry_run=False):

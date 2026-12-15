@@ -503,7 +503,8 @@ class OfflineExecutor:
         eligible=max(0,min(plan['cash_paise'],a,b)-inputs['reserved_buy_paise']) if a is not None and b is not None else None
         original_plan,original_inputs=plan,inputs
         plan,inputs=j.execution_commitments(plan,inputs)
-        result=prepare_tickets(plan,user=j.user,mode=j.context()['mode'],now=now,**inputs)
+        result=prepare_tickets(plan,user=j.user,mode=j.context()['mode'],now=now,
+                               allocated_capital_paise=j.store.settings()['capital_paise'],**inputs)
         fresh=next((t for t in result['tickets'] if (t['symbol'],t['side'])==(saved['symbol'],saved['side'])),None)
         if fresh is None:raise TicketConflict('Current ticket no longer eligible')
         used={fresh['symbol']}|({h['symbol'] for h in plan['holdings']} if fresh['side']=='BUY' else set())
