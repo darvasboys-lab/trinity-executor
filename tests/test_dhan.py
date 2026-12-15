@@ -199,3 +199,47 @@ def test_failed_recovery_digest_cooldown(tmp_path):
     for _ in range(2):
         with pytest.raises(DhanError):reader_for_account(store,httpx.MockTransport(broker)).funds()
     assert len(attempts)==1
+
+@pytest.mark.parametrize('status,code,message,empty', [
+    (500,'DH-1111','No holdings available',True),
+    (500,'DH-1111','Service unavailable',False),
+    (500,'DH-999','No holdings available',False),
+    (401,'DH-1111','No holdings available',False),
+    (429,'DH-1111','No holdings available',False),
+    (503,None,'No holdings available',False),
+])
+def test_empty_holdings_broker_response(status,code,message,empty):
+    seen=[]
+    def broker(req):
+        seen.append((req.method,req.url.path))
+        if req.url.path.endswith('/profile'):
+            return httpx.Response(200,json={'dhanClientId':'101'})
+        return httpx.Response(status,json={'errorCode':code,'errorMessage':message})
+    reader=DhanReader(CONFIG,httpx.MockTransport(broker))
+    if empty:
+        assert reader.holdings()==[]
+        # The identical response on positions must never imply a flat book.
+        with pytest.raises(DhanError):
+            reader.positions()
+    else:
+        with pytest.raises(DhanError):
+            reader.holdings()
+    assert seen[:2]==[('GET','/v2/profile'),('GET','/v2/holdings')]
+
+
+def test_connection_accepts_explicit_empty_delivery_book(tmp_path):
+    root=tmp_path/'executor'
+    initialize(root,('udit',))
+    store=AccountStore(root,'udit')
+    store.save_credentials(json.dumps(CONFIG).encode())
+    def broker(req):
+        if req.url.path.endswith('/fundlimit'):
+            return httpx.Response(200,json={'dhanClientId':'101','availabelBalance':100})
+        if req.url.path.endswith('/holdings'):
+            return httpx.Response(500,json={'errorCode':'DH-1111','errorMessage':'No holdings available'})
+        assert req.url.path.endswith('/profile')
+        return httpx.Response(200,json={'dhanClientId':'101'})
+    evidence=check_connection(store,httpx.MockTransport(broker))
+    assert evidence['connected'] is True
+    assert evidence['holding_count']==0
+    assert evidence['funds_identity_verified'] is True

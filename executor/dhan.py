@@ -354,7 +354,17 @@ class DhanReader:
 
     def holdings(self):
         self.verify_identity()
-        rows = self._read('GET','/holdings')
+        try:
+            rows = self._read('GET','/holdings')
+        except DhanError as exc:
+            # Dhan can encode an empty delivery book as an HTTP 5xx.
+            # Only accept the exact observed code and message, after identity
+            # verification. Never normalize unrelated outages or auth errors.
+            if (exc.code == 'broker_unavailable'
+                    and exc.broker_code == 'DH-1111'
+                    and (exc.broker_message or '').strip().casefold() == 'no holdings available'):
+                return []
+            raise
         if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):
             raise DhanError('unexpected_broker_response')
         # Keep raw broker quantities and segments; ownership is NOT inferred here.
