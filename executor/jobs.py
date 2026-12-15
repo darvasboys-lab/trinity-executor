@@ -426,7 +426,8 @@ def _with_card_account(result,store):
     from .execution import cnc_authorization
     card,caption=result
     try:
-        card['account']=unescape(Operations._mask(credentials(store).get('client_id')))
+        if card.get('account') in (None,'Not observed'):
+            card['account']=unescape(Operations._mask(credentials(store).get('client_id')))
         card['live_authorized']=cnc_authorization(store)['enabled'] is True
     except Exception:
         card['live_authorized']=False
@@ -1151,7 +1152,7 @@ def cap_reviewed_cash(eligible, reader):
 
 
 
-def live_eligibility(portfolio, plan, reader, master, *, clock):
+def live_eligibility(portfolio, plan, reader, master, *, clock, display_funds=None):
     """Read-only broker evidence for actual strategy cash and owned delivery.
 
     The verified import is the ownership anchor. Exact aggregate comparison
@@ -1205,7 +1206,11 @@ def live_eligibility(portfolio, plan, reader, master, *, clock):
             if owned or retained or symbol in observed_symbols or symbol in unmatched:
                 if symbol in items:buys[symbol]=items[symbol]
     sells.update(unmatched)
-    try:cap=reader.funds()['cnc_cash_cap_paise'] if cash_known else None
+    try:
+        observed_funds=reader.funds() if cash_known else {}
+        cap=observed_funds['cnc_cash_cap_paise'] if cash_known else None
+        if display_funds is not None:
+            display_funds['available_trading_balance']=observed_funds.get('available_trading_balance')
     except (DhanError,KeyError,TypeError) as exc:
         if isinstance(exc,DhanError) and exc.code=='account_identity_mismatch':raise
         cap=None
@@ -1417,10 +1422,10 @@ def production_cli(args):
         _check_file(path);raw=path.read_bytes()
         if sha256(raw).hexdigest()!=args.master_sha256:raise ValueError('Reviewed master hash required')
         return parse_master(raw.decode('utf-8-sig'))
-    def eligibility_for(p,master,plan,reader,data):
+    def eligibility_for(p,master,plan,reader,data,*,display_funds=None):
         snap=p.ledger.snapshot();own=p.ownership(snap)
         Operations(p.store).ownership_notice(own['owned'],{r['symbol']:r['quantity'] for r in snap['positions']},clock())
-        if args.evidence_dir is None:return live_eligibility(p,plan,reader,master,clock=clock)
+        if args.evidence_dir is None:return live_eligibility(p,plan,reader,master,clock=clock,display_funds=display_funds)
         at=datetime.fromisoformat(data['observed_at']);now=clock()
         if not aware(at) or not 0<=(now-at).total_seconds()<=5 or at.astimezone(IST).date().isoformat()!=plan['trade_date']:
             raise ValueError('Current normalized cash/ownership evidence required')
@@ -1431,12 +1436,14 @@ def production_cli(args):
         p=portfolio(store);data=evidence(store,required=False);master=reviewed_master()
         from .execution import cnc_authorization
         def prepare_once(recorded_only=False):
+            display_funds={}
             def eligible(user,plan,reader):
-                inputs=eligibility_for(p,master,plan,reader,data)
+                inputs=eligibility_for(p,master,plan,reader,data,display_funds=display_funds)
                 if recorded_only:inputs.pop('proposed_allocation_paise',None)
                 return inputs
-            return prepare_trinity_current(p,args.active_app,args.accounts,master=master,
+            view=prepare_trinity_current(p,args.active_app,args.accounts,master=master,
                 eligibility=eligible,fee_reserve=cnc_fee_estimate,clock=clock)
+            return {**view,**display_funds}
         view=prepare_once()
         # Locked production remains read-only. A future reviewed Manual CNC
         # release may record actual verified allocated funds before order

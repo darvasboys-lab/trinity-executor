@@ -54,6 +54,7 @@ def assert_png(call,dry):
         assert r>=240 and g>=230 and b>=210
         warm=image.convert('RGB').getpixel((970,0))
         assert warm[0]>warm[2] and warm[2]<b
+    with Image.open(BytesIO(png)) as image:
         image.verify()
     assert ('[DRY RUN]' in caption)==dry and '\n' not in caption
 
