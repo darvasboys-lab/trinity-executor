@@ -154,3 +154,17 @@ def test_critical_reapproval_and_cutoff_text_only(ops):
                              timestamp=NOW.isoformat(),status='PARTIAL',cancel_state='NOT_REQUESTED'),NOW,**kw)
     assert [c[0] for c in send.calls]==['text','text']
     assert 'Order Ref: order1' in send.calls[1][2]
+
+
+def test_royal_gold_polish_preserves_canvas_and_values():
+    p=plan()
+    p.update(orders=[dict(side='BUY',symbol='GEM2',filled=2,quantity=2,
+                          state='FILLED',cancel_state='NOT_REQUESTED')],
+             accounting=dict(pending_count=0,provisional_fee_symbols=[]))
+    obs=dict(funds={'eligible_strategy_cash_paise':100000},
+             holdings=[dict(symbol='GEM2',quantity=2)])
+    card,caption=jobs._closing_card(p,NOW,True,obs)
+    assert ('holdings','Active Holdings',['GEM2 × 2']) in card['sections']
+    png=jobs.render_royal_gold(card)
+    assert_png(('photo','101',png,caption),True)
+    assert png==jobs.render_royal_gold(card)

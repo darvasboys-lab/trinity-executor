@@ -176,7 +176,14 @@ def render_royal_gold(card):
     bg='#0E1117'; surface='#161B26'; border='#2A3244'; gold='#D4AF37'
     ink='#F5F1E6'; muted='#94A3B8'
     colors={'green':'#16A34A','amber':'#D97706','red':'#DC2626','gold':'#C9A24B'}
+    accents={'green':'#63DCA4','amber':'#F5BE68','red':'#FCA5A5','gold':'#E7C777'}
+    tints={'green':'#102B27','amber':'#352518','red':'#352027','gold':'#2E291E'}
     image=Image.new('RGB',(1200,1080),bg); d=ImageDraw.Draw(image)
+    # Restrained vertical navy gradient, deterministic and cheap to draw.
+    for gy in range(1080):
+        blend=gy/1079
+        d.line((0,gy,1199,gy),fill=(int(17-5*blend),int(23-7*blend),int(33-11*blend)))
+    closing=card['title'].endswith('CLOSING REPORT')
     fonts={}
     def font(size,bold=False):
         key=(size,bold)
@@ -196,49 +203,58 @@ def render_royal_gold(card):
             f=font(n,bold)
             if d.textlength(value,font=f)<=width:return value,f
         raise ValueError('Card field exceeds available width')
-    def draw(x,y,value,width,size=25,color=ink,bold=False):
+    def draw(x,y,value,width,size=25,color=ink,bold=False,right=False):
         value,f=fit(value,width,size,bold)
-        d.text((x,y),value,font=f,fill=color,anchor='lt')
+        d.text((x+width if right else x,y),value,font=f,fill=color,anchor='rt' if right else 'lt')
     def box(x,y,w,h,fill=surface,outline=border):
-        d.rounded_rectangle((x,y,x+w,y+h),radius=12,fill=fill,outline=outline,width=2)
+        d.rounded_rectangle((x,y,x+w,y+h),radius=12,fill=fill,outline=outline,width=1)
+        if h>=40:d.line((x+13,y+2,x+w-13,y+2),fill='#30384A',width=1)
     def pill(x,y,value,color):
-        value,f=fit(value,260,23,True);w=int(d.textlength(value,font=f))+32
-        d.rounded_rectangle((x,y,x+w,y+40),radius=20,fill=colors[color])
-        d.text((x+16,y+9),value,font=f,fill='#FFFFFF',anchor='lt')
-    draw(42,38,'TRINITY EXECUTOR',760,24,gold,True)
-    if card['dry_run']:pill(964,32,'DRY RUN','amber')
-    draw(42,76,card['title'],1116,37,ink,True)
-    pill(42,124,card['user'].upper(),'gold')
-    draw(160,132,card['meta'],998,24,muted)
-    y=180
+        value,f=fit(value,260,21,True);w=int(d.textlength(value,font=f))+28
+        d.rounded_rectangle((x,y,x+w,y+34),radius=17,fill=tints[color],outline=colors[color],width=1)
+        d.text((x+14,y+7),value,font=f,fill=accents[color],anchor='lt')
+    box(42,35,1116,110,fill='#171E2A',outline='#414038')
+    d.ellipse((57,50,121,114),outline='#C9A24B',width=2)
+    d.ellipse((63,56,115,108),outline='#71603A',width=1)
+    d.text((89,82),'T',font=font(33,True),fill=gold,anchor='mm')
+    draw(137,48,'TRINITY EXECUTOR',700,24,gold,True)
+    if card['dry_run']:pill(974,45,'DRY RUN','amber')
+    draw(137,82,card['title'],1000,29,ink,True)
+    pill(137,108,card['user'].upper(),'gold')
+    draw(250,115,card['meta'],880,21,muted)
+    y=165
     if card.get('banner'):
-        label,tone=card['banner'];box(42,y,1116,52,outline=colors[tone])
-        draw(58,y+14,label,1084,25,colors[tone],True);y+=64
+        label,tone=card['banner'];box(42,y,1116,52,fill=tints[tone],outline=colors[tone])
+        d.ellipse((59,y+20,70,y+31),fill=accents[tone])
+        draw(84,y+14,label,1058,25,accents[tone],True);y+=64
     for section in card['sections']:
         kind=section[0]
         if kind=='table':
             _,heading,headers,widths,rows,empty=section
-            draw(42,y,heading,1116,26,gold,True);y+=35
+            draw(42,y,heading,1116,24,gold,True);y+=35
             if not rows:
-                box(42,y,1116,48);draw(58,y+12,empty,1084,23,muted);y+=56;continue
+                h=70 if closing else 48
+                box(42,y,1116,h);draw(58,y+(h-24)//2,empty,1084,23,muted);y+=h+12;continue
             box(42,y,1116,36);x=54
             for label,w in zip(headers,widths):
-                draw(x,y+8,label,w-12,19,muted,True);x+=w
+                draw(x,y+8,label,w-12,19,muted,True,right=label in ('Live CMP','Budget','Qty','Est. cost','Filled / Qty'));x+=w
             y+=40
             for cells,note in rows:
-                h=42+(28 if note else 0)
+                base_h=58 if closing else 42
+                h=base_h+(28 if note else 0)
                 if y+h>1000:raise ValueError('Card table exceeds canvas')
                 box(42,y,1116,h);x=54
-                for cell,w in zip(cells,widths):
+                for cell,w,label in zip(cells,widths,headers):
                     value,tone=cell if isinstance(cell,tuple) else (cell,None)
+                    mid=(base_h-32)//2
                     if tone:
                         value,f=fit(value,w-28,21,True)
                         pw=int(d.textlength(value,font=f))+18
-                        d.rounded_rectangle((x,y+5,x+pw,y+37),radius=13,fill=colors[tone])
-                        d.text((x+9,y+11),value,font=f,fill='#FFFFFF',anchor='lt')
-                    else:draw(x,y+10,value,w-12,23,ink)
+                        d.rounded_rectangle((x,y+mid,x+pw,y+mid+32),radius=13,fill=tints[tone],outline=colors[tone],width=1)
+                        d.text((x+9,y+mid+6),value,font=f,fill=accents[tone],anchor='lt')
+                    else:draw(x,y+(base_h-23)//2,value,w-12,23,ink,bold=label=='Symbol',right=label in ('Live CMP','Budget','Qty','Est. cost','Filled / Qty'))
                     x+=w
-                if note:draw(54,y+39,note,1084,19,muted)
+                if note:draw(54,y+base_h-3,note,1084,19,muted)
                 y+=h+4
             y+=9
         elif kind=='tiles':
@@ -246,19 +262,31 @@ def render_royal_gold(card):
             if heading:draw(42,y,heading,1116,26,gold,True);y+=35
             w=(1116-12*(columns-1))//columns
             for start in range(0,len(tiles),columns):
-                row=tiles[start:start+columns];h=82 if columns==2 else 70
+                row=tiles[start:start+columns];h=100 if closing else 82 if columns==2 else 70
                 if y+h>1000:raise ValueError('Card tiles exceed canvas')
                 for i,(label,value,tone) in enumerate(row):
-                    x=42+i*(w+12);box(x,y,w,h)
-                    draw(x+14,y+10,label,w-28,20,muted)
-                    draw(x+14,y+38,value,w-28,26,colors.get(tone,ink),True)
+                    x=42+i*(w+12);tile_w=1116 if len(row)==1 else w
+                    box(x,y,tile_w,h)
+                    draw(x+14,y+12,label,tile_w-28,20,muted)
+                    draw(x+14,y+(48 if closing else 38),value,tile_w-28,26,accents.get(tone,ink),True)
                 y+=h+8
             y+=6
         elif kind=='advisory':
             _,label,value=section
             box(42,y,1116,72,outline=colors['amber'])
-            draw(58,y+10,label,1084,22,colors['amber'],True)
+            draw(58,y+10,label,1084,22,accents['amber'],True)
             draw(58,y+37,value,1084,21,ink);y+=82
+        elif kind=='holdings':
+            _,label,values=section
+            draw(42,y,label,1116,24,gold,True);y+=37
+            x=42
+            for value in values:
+                value,f=fit(value,1050,23,True);pw=int(d.textlength(value,font=f))+44
+                if x+pw>1158:x=42;y+=52
+                if y+42>1000:raise ValueError('Card holdings exceed canvas')
+                box(x,y,pw,42,fill='#1B2532',outline='#414C5B')
+                d.text((x+22,y+10),value,font=f,fill=ink,anchor='lt');x+=pw+10
+            y+=54
         elif kind=='note':
             _,label,value=section
             draw(42,y,label,1116,23,gold,True);y+=30
@@ -272,11 +300,14 @@ def render_royal_gold(card):
             y+=7
         else:raise ValueError('Unknown card section')
     if y+54>1060:raise ValueError('Card exceeds canvas')
-    d.line((42,y+2,1158,y+2),fill=border,width=2)
-    draw(42,y+13,card['footer'],1116,20,muted)
     height=max(760,min(1080,y+64))
+    footer_y=height-64
+    d.line((42,footer_y+2,1158,footer_y+2),fill=border,width=1)
+    draw(42,footer_y+13,card['footer'],1116,20,muted)
     image=image.crop((0,0,1200,height))
-    ImageDraw.Draw(image).rounded_rectangle((20,20,1180,height-20),radius=20,outline='#C9A24B',width=2)
+    frame=ImageDraw.Draw(image)
+    frame.rounded_rectangle((20,20,1180,height-20),radius=20,outline='#8E7540',width=1)
+    frame.rounded_rectangle((25,25,1175,height-25),radius=17,outline='#4C4432',width=1)
     out=BytesIO();image.save(out,format='PNG',compress_level=1)
     return out.getvalue()
 
@@ -359,7 +390,7 @@ def _closing_card(plan,now,dry_run,obs):
         ('Provisional Charges',(', '.join(a.get('provisional_fee_symbols',[])) or 'None') if a else 'Not observed',None),
         ('Eligible Strategy Cash',cash,None)]))
     holdings=obs.get('holdings')
-    c['sections'].append(('note','Active Holdings',(' · '.join(f"{h['symbol']} × {h['quantity']}" for h in holdings) or 'None') if holdings is not None else 'Not observed'))
+    c['sections'].append(('holdings','Active Holdings',([f"{h['symbol']} × {h['quantity']}" for h in holdings] or ['None']) if holdings is not None else ['Not observed']))
     return c,_caption(plan['user'],dry_run,'15:30 Closing',f"{len(rows)} orders · Cash {cash}")
 
 
