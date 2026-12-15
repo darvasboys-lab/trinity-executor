@@ -76,7 +76,9 @@ def affordable(budget, limit, fee):
 
 def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age_seconds,
                     eligible_strategy_cash_paise, eligible_broker_cash_paise,
-                    reserved_buy_paise, open_buys, open_sells, verified_sellable, fee_reserve):
+                    reserved_buy_paise, open_buys, open_sells, verified_sellable, fee_reserve,
+                    product='CNC', mtf_margin_bps=None, mtf_cash_cap_paise=None,
+                    mtf_sellable=None, mtf_fee_reserve=None):
     """Consume a trusted Phase 04 plan and separately verified per-account inputs.
 
     Cash inputs are eligible CNC cash BEFORE the supplied open-order reservations;
@@ -90,6 +92,7 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
         raise ValueError('Invalid account or mode')
     if not aware(now) or type(max_quote_age_seconds) is not int or max_quote_age_seconds<=0:
         raise ValueError('Explicit clock and quote age required')
+    if product not in ('CNC','MTF'):raise ValueError('Unknown product')
     now=now.astimezone(IST)
     if (plan['strategy']!=STRATEGY or plan['trade_date']!=now.date().isoformat()
             or plan['signal_date']>=plan['trade_date'] or not time(15,10)<=now.time()<time(15,25)):
@@ -110,12 +113,18 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
     available=None
     if eligible_strategy_cash_paise is not None and eligible_broker_cash_paise is not None:
         available=max(0,min(cash,amount(eligible_strategy_cash_paise),amount(eligible_broker_cash_paise))-reserved)
+    if product=='MTF':
+        # No collateral or assumed leverage. Full notional reserved even when
+        # independently reviewed margin is lower; offline MTF preview only.
+        available=min(available,amount(mtf_cash_cap_paise)) if available is not None and mtf_cash_cap_paise is not None and callable(mtf_fee_reserve) else None
+        verified_sellable=mtf_sellable or {}  # never use CNC delivery for MTF SELL
+        if callable(mtf_fee_reserve):fee_reserve=mtf_fee_reserve
     initial_available=available
 
     def make(item,side,quantity,limit,fee):
         result=dict(user=user,strategy=STRATEGY,signal_date=plan['signal_date'],trade_date=plan['trade_date'],
                     symbol=item['symbol'],sector=item['sector'],security_id=instruments[item['symbol']].security_id,
-                    side=side,product='CNC',quantity=quantity,limit_price=limit,fee_reserve_paise=fee,
+                    side=side,product=product,quantity=quantity,limit_price=limit,fee_reserve_paise=fee,
                     order_type='LIMIT' if side=='BUY' else 'MARKET',reference_cmp=format(prices[item['symbol']],'f'),
                     exit_reason=item.get('reason') if side=='SELL' else None,
                     mode=mode,ledger_revision=plan['ledger_revision'])
@@ -138,6 +147,8 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
             s=h['symbol']
             if h['action']!='SELL':
                 continue
+            if product=='MTF' and not callable(mtf_fee_reserve):
+                reasons[s]='Verified MTF charges unavailable';continue
             if s in open_sells:
                 reasons[s]='Outstanding SELL still committed'
                 continue
@@ -158,6 +169,10 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
             if slots==0 or s in symbols or sector in sectors:
                 reasons[s]='Slot, symbol or sector already committed'
                 continue
+            if product=='MTF':
+                margin=(mtf_margin_bps or {}).get(s)
+                if type(margin) is not int or not 0<margin<=10000:
+                    reasons[s]='Verified MTF scrip eligibility/margin unavailable';continue
             if (not plan['funded'] or not plan['risk']['known'] or denominator not in (3,6)
                     or equity is None or available is None or s not in prices):
                 reasons[s]='Verified equity, eligible cash, risk or quote unavailable'
@@ -235,10 +250,11 @@ class TicketJournal:
         session = now.date().isoformat()
         saved = db.execute('SELECT observed_at,settings_generation,body FROM daily_plans WHERE user=? AND session_date=?',
                            (self.user,session)).fetchone()
-        base = {'user':self.user,'trade_date':session,'mode':mode,'preview_only':True,
+        product=db.execute('SELECT product_mode FROM preferences WHERE id=1').fetchone()[0]
+        base = {'user':self.user,'trade_date':session,'mode':mode,'product':product,'preview_only':True,
                 'tickets':[], 'reserved_buy_paise':0, 'actionable':False}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='broker_orders'").fetchone():
-            base['orders']=[dict(version=v,symbol=json.loads(raw)['symbol'],side=json.loads(raw)['side'],quantity=json.loads(raw)['quantity'],state=state,order_ref=oid or corr,filled=n,cancel_state=cs,alert_sent=bool(a),alert_error=bool(e),reason=r,order_type=json.loads(raw).get('order_type','LIMIT'),limit_price=json.loads(raw).get('limit_price'),reference_cmp=json.loads(raw).get('reference_cmp')) for v,raw,state,oid,corr,n,cs,a,e,r in db.execute("SELECT i.version,i.body,i.state,b.order_id,b.correlation,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND (i.session_date=? OR i.state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING'))",(self.user,session))]
+            base['orders']=[dict(version=v,symbol=json.loads(raw)['symbol'],side=json.loads(raw)['side'],quantity=json.loads(raw)['quantity'],state=state,order_ref=oid or corr,filled=n,cancel_state=cs,alert_sent=bool(a),alert_error=bool(e),reason=r,product=json.loads(raw).get('product','CNC'),order_type=json.loads(raw).get('order_type','LIMIT'),limit_price=json.loads(raw).get('limit_price'),reference_cmp=json.loads(raw).get('reference_cmp')) for v,raw,state,oid,corr,n,cs,a,e,r in db.execute("SELECT i.version,i.body,i.state,b.order_id,b.correlation,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND (i.session_date=? OR i.state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING'))",(self.user,session))]
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owned_lots'").fetchone():
             allocations=db.execute("SELECT kind,event,fee_final,synced FROM owned_lots WHERE user=? AND kind NOT IN ('PERSONAL','IMPORT_MANIFEST')",(self.user,)).fetchall()
             unallocated=db.execute('SELECT COUNT(*) FROM fills f LEFT JOIN owned_lots l ON f.user=l.user AND f.trade_ref=l.trade_ref WHERE f.user=? AND l.trade_ref IS NULL',(self.user,)).fetchone()[0]
@@ -262,7 +278,7 @@ class TicketJournal:
             if valid:
                 reserved+=cost
         return {**plan,**base,'observed_at':stamp,'tickets':tickets,'reserved_buy_paise':reserved,
-                'actionable':current and mode=='Manual Approval' and bool(tickets),
+                'actionable':current and mode=='Manual Approval' and product=='CNC' and bool(tickets),
                 'reason':None if current else 'Ticket window closed, paused or settings changed'}
 
     def view(self, now):
@@ -330,7 +346,8 @@ class TicketJournal:
                     raise TicketConflict('Refresh ticket evidence')
                 return self._view(db,now)
             plan,inputs=self._execution_commitments(db,plan,inputs)
-            result=prepare_tickets(plan,user=self.user,now=now,mode=mode,**inputs)
+            product=db.execute('SELECT product_mode FROM preferences WHERE id=1').fetchone()[0]
+            result=prepare_tickets(plan,user=self.user,now=now,mode=mode,product=product,**inputs)
             existing={(side,symbol):(sequence,version,epoch,json.loads(raw),state,approved)
                       for side,symbol,sequence,version,epoch,raw,state,approved in db.execute(
                           'SELECT side,symbol,sequence,version,settings_generation,body,state,approved_at FROM order_intents WHERE user=? AND session_date=?',(self.user,session))}

@@ -277,3 +277,34 @@ def test_expired_not_confused_with_cancel_confirmation(env):
     b.reports[j.orders()[0]['correlation']]['status']='EXPIRED';clock[0]=CUT;e.cutoff()
     row=j.orders()[0];assert row['state']=='EXPIRED' and row['cancel_state']=='EXPIRED'
     assert alerts[0][1]['cancel_state']=='EXPIRED' and not any(c[0]=='cancel' for c in b.calls)
+
+
+def test_mtf_payload_gate_is_independent(env):
+    from executor.execution import LIVE_MTF_RELEASE,mtf_payload,mtf_authorization
+    root,j,*_=env
+    j.store.configure(product='MTF')
+    assert LIVE_MTF_RELEASE is None and not mtf_authorization(j.store)['enabled']
+    with pytest.raises(PermissionError):mtf_payload(j.store,{},'fixture','101',Decimal('0.05'))
+
+
+def test_mtf_fixture_payload_buy_sell_and_wrong_account(tmp_path):
+    import httpx
+    from executor.execution import mtf_payload,mtf_authorization,route_fingerprint
+    root=tmp_path/'rehearsal'/'executor';root.parent.mkdir(mode=0o700);initialize(root,('udit',))
+    store=AccountStore(root,'udit');store.configure(product='MTF')
+    store.save_credentials(json.dumps({'client_id':'101','access_token':'fixture','route':{'mode':'direct','client_id':'101','expected_ip':'8.8.4.4'}}).encode())
+    marker=root/'DRY_RUN';marker.write_text('trinity-isolated-verification-v1\n');marker.chmod(0o600)
+    approval=store.db.parent/'LIVE_MTF_APPROVED.local.json'
+    approval.write_text(json.dumps({'phase':11,'user':'udit','client_id':'101','route_sha256':route_fingerprint(store),'release_sha':'a'*40,'approved':True}))
+    approval.chmod(0o600)
+    transport=httpx.MockTransport(lambda req:pytest.fail('Payload construction must never transmit'))
+    base={'user':'udit','product':'MTF','security_id':1,'quantity':5}
+    assert mtf_authorization(store,fixture_release='a'*40)['enabled']
+    buy=mtf_payload(store,dict(base,side='BUY',limit_price='102.00'),'fixture','101',Decimal('0.05'),transport=transport,fixture_release='a'*40)
+    sell=mtf_payload(store,dict(base,side='SELL'),'fixture','101',Decimal('0.05'),transport=transport,fixture_release='a'*40)
+    assert buy['productType']=='MTF' and buy['orderType']=='LIMIT' and Decimal(buy['price'])==Decimal('102')
+    assert sell['productType']=='MTF' and sell['orderType']=='MARKET' and sell['price']==0
+    with pytest.raises(PermissionError):
+        mtf_payload(store,base,'fixture','101',Decimal('0.05'),transport=transport,fixture_release='b'*40)
+    with pytest.raises(ValueError):
+        mtf_payload(store,dict(base,user='aman',side='SELL'),'fixture','101',Decimal('0.05'),transport=transport,fixture_release='a'*40)

@@ -63,7 +63,7 @@ def test_denied_requests_do_not_save(env,changes,expected):
     assert not (root/'users'/'udit'/'executor.sqlite3').exists()
 
 
-@pytest.mark.parametrize('body',[{'user':'aman'},{'product':'MTF'},{'mode':'DRY_RUN'},{'capital_paise':True},{'capital_paise':-1},{'credentials':{'client_id':'test','access_token':{'secret':SECRET}}},{'credentials':{'client_id':'test'}}])
+@pytest.mark.parametrize('body',[{'user':'aman'},{'product':'INTRADAY'},{'mode':'DRY_RUN'},{'capital_paise':True},{'capital_paise':-1},{'credentials':{'client_id':'test','access_token':{'secret':SECRET}}},{'credentials':{'client_id':'test'}}])
 def test_bad_input_not_echoed(env,body):
     _,client=env
     r=client.post(PREFIX+'/setup',headers=headers(),json=body)
@@ -148,3 +148,12 @@ def test_encrypted_route_and_distinct_ip(env):
     assert account_route(u).expected_ip=='8.8.4.4'
     assert b'8.8.4.4' not in u.db.read_bytes()
     assert not (u.db.parent/'route.local.json').exists()
+
+
+def test_product_is_private_and_mtf_never_live(env):
+    root,client=env
+    result=client.post(PREFIX+'/setup',headers=headers(),json={'product':'MTF'})
+    assert result.status_code==200 and result.json()['product']=='MTF'
+    assert result.json()['live_enabled'] is False
+    assert client.get(PREFIX+'/status',headers=headers('aman')).json()['product']=='CNC'
+    assert client.post(PREFIX+'/approve',headers=headers(),json={'version':'a'*64}).status_code==409

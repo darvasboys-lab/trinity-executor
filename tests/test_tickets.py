@@ -101,3 +101,18 @@ def test_tick_serialization_and_pause():
 def test_t06_reject_outside_ticket_window(now):
     x=inputs();x['now']=now
     with pytest.raises(ValueError,match='window'):prepare_tickets(**x)
+
+
+def test_offline_mtf_requires_explicit_margin_and_excludes_collateral():
+    x=inputs();x['product']='MTF'
+    assert prepare_tickets(**x)['tickets']==[]
+    x.update(mtf_margin_bps={'B':2500},mtf_cash_cap_paise=1000000,mtf_fee_reserve=lambda side,sid,q,p:1000)
+    result=prepare_tickets(**x)
+    assert [r['product'] for r in result['tickets']]==['MTF']
+    r=result['tickets'][0]
+    assert r['quantity']*102000+r['fee_reserve_paise']<=1000000
+    assert 'C' in result['reasons']
+    x['plan']['holdings'][0]['action']='SELL';x['verified_sellable']={'A':2300}
+    assert all(r['side']!='SELL' for r in prepare_tickets(**x)['tickets'])
+    x['mtf_sellable']={'A':10}
+    assert any(r['side']=='SELL' and r['quantity']==10 for r in prepare_tickets(**x)['tickets'])

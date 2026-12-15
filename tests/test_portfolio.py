@@ -321,3 +321,25 @@ def test_market_sell_close_card_requires_synced_ledger(ledgers):
     assert not j.sync_pending()['pending']
     result=j.closing_execution(j.orders()[0]);assert result['position_closed'] and result['open_quantity']==0
     assert result['entry_price']=='900.00' and result['gross_realized_paise']==280000 and result['filled']==28
+
+
+def test_web_starting_holdings_link_existing_and_exclude_personal(ledgers):
+    j=ledgers[3]['udit']
+    existing=dict(type='buy',date='2026-12-15',symbol='A',quantity=28,price=100000,fees=1000,reference='manual-confirmed',sector='Auto',signalDate='2026-12-14')
+    j.ledger.submit(dict(id='web-existing-buy-001',revision=1,event=existing))
+    before=j.ledger.snapshot()
+    snap={'digest':'a'*64,'rows':[{'symbol':'A','quantity':30}],'ledger_revision':before['revision']}
+    with pytest.raises(AccountingPending):j.confirm_starting_holdings(snap,{'A':30})
+    digest=j.confirm_starting_holdings(snap,{'A':28})
+    assert j.confirm_starting_holdings(snap,{'A':28})==digest
+    assert j.ledger.snapshot()==before
+    assert j.ownership(before)['owned']=={'A':28}
+    assert j.ownership(before)['personal_imported']=={'A':2}
+
+
+def test_web_confirm_empty_does_not_create_trade(ledgers):
+    j=ledgers[3]['udit'];before=j.ledger.snapshot()
+    snap={'digest':'a'*64,'rows':[],'ledger_revision':before['revision']}
+    with pytest.raises(ValueError):j.confirm_starting_holdings(snap,{})
+    j.confirm_starting_holdings(snap,{},confirm_empty=True)
+    assert j.ledger.snapshot()==before and j.view(SEND)['accounting']['import_confirmed']

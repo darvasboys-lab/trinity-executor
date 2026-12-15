@@ -305,9 +305,9 @@ class Operations:
             raise ValueError('Foreign or stale ticket plan')
         user=escape(self.user.capitalize());mode=escape(plan['mode']);at=now.astimezone(IST)
         lines=[self._header(f'📋 <b>TRINITY EXECUTOR — 15:10 Ticket Preview ({user})</b>',dry_run),
-               '📊 <b>Trade Details</b>',f"Session {at.strftime('%d %b %Y')} | CNC"]
+               '📊 <b>Trade Details</b>',f"Session {at.strftime('%d %b %Y')} | {escape(plan.get('product','CNC'))}"]
         for t in plan['tickets']:
-            line=f"{escape(t['side'])} {escape(t['symbol'])} × {escape(str(t['quantity']))} · {self._order_type(t)} · {escape(t['state'])}"
+            line=f"{escape(t['side'])} {escape(t['symbol'])} × {escape(str(t['quantity']))} · <b>{escape(t.get('product','CNC'))}</b> · {self._order_type(t)} · {escape(t['state'])}"
             if t['side']=='BUY' and t.get('limit_price'):
                 from .tickets import paise
                 line+=' · Est. '+self._money(t['quantity']*paise(t['limit_price'])+t.get('fee_reserve_paise',0))
@@ -337,7 +337,7 @@ class Operations:
             return False
         status=r['state'];symbol=escape(r['symbol']);mode=escape(r['mode']);user=escape(self.user.capitalize())
         lines=[self._header(f'✅ <b>Trade Order Processed: {symbol}</b>',dry_run),'📊 <b>Trade Details</b>',
-               f"Action {escape(r['side'])} | CNC · Quantity {escape(str(r['quantity']))}",
+               f"Action {escape(r['side'])} | <b>{escape(r.get('product','CNC'))}</b> · Quantity {escape(str(r['quantity']))}",
                'Order Type: '+('MARKET' if r.get('order_type')=='MARKET' else 'LIMIT @ ₹'+escape(str(r['limit_price']))),
                'Account: '+self._mask(r.get('client_id'))]
         if status=='ACK':lines.extend(['⏳ <b>Status: Order Submitted</b>','Awaiting Dhan execution confirmation.'])
@@ -419,7 +419,7 @@ class Operations:
         summary=dict(authentication=authentication,token_renewed=evidence.get('token_issued') is True,identity=matched,observed_egress=evidence.get('observed_egress'),route_mode=evidence.get('route_mode'),expiry_time=expiry,expiry_through_next_session=through,master_ok=bool(master_ok),readiness=readiness,recovery_id=recovery_id,recovery_pending=bool(recovery_id))
         self._record('health','health',summary,'RECORDED',now)
         title='🟢 <b>TRINITY EXECUTOR — DHAN TOKEN RECOVERY VERIFIED</b>' if recovered else '🕔 <b>TRINITY EXECUTOR — 05:00 PM DHAN HEALTH CHECK</b>'
-        lines=[self._header(title,dry_run),f"🤖 Account: <b>{escape(self.user.capitalize())}</b> | 🕒 {at.strftime('%d %b %Y, %H:%M:%S')} IST",'🔑 Dhan authentication: '+('Verified' if authentication else 'Review required'), '🔄 Token renewal: '+('AUTO-RECOVERED' if recovered else 'Verified' if summary['token_renewed'] else 'Not verified'), '💳 Dhan account identity: '+self._mask(evidence.get('client_id'))+' · '+('Verified' if matched else 'Not verified'), '🌐 Static egress IP: '+escape(str(summary['observed_egress'] or 'Not observed')), '⏳ Token expiration: '+escape(str(expiry or 'Unknown'))+' · Through next session 15:35 IST: '+('Verified' if through else 'Not verified'), '💰 Broker funds: '+(('Available trading balance ₹'+escape(str((evidence.get('funds') or {}).get('available_trading_balance','not observed')))+' (not eligible CNC cash)') if matched else 'Unknown'), '📚 Scrip master: '+('Updated' if master_ok else 'Not verified'), '⚙️ Trading mode: '+escape(self.store.settings()['mode']), '🚦 Next trading session readiness: '+('READY' if recovered else readiness), '📊 <b>Overall result: '+('RECOVERED — NO ACTION REQUIRED' if recovered else 'VERIFIED CHECKS' if ready else 'REVIEW REQUIRED')+'</b>']
+        lines=[self._header(title,dry_run),f"🤖 Account: <b>{escape(self.user.capitalize())}</b> | 🕒 {at.strftime('%d %b %Y, %H:%M:%S')} IST",'🔑 Dhan authentication: '+('Verified' if authentication else 'Review required'), '🔄 Token renewal: '+('AUTO-RECOVERED' if recovered else 'Verified' if summary['token_renewed'] else 'Not verified'), '💳 Dhan account identity: '+self._mask(evidence.get('client_id'))+' · '+('Verified' if matched else 'Not verified'), '🌐 Static egress IP: '+escape(str(summary['observed_egress'] or 'Not observed')), '⏳ Token expiration: '+escape(str(expiry or 'Unknown'))+' · Through next session 15:35 IST: '+('Verified' if through else 'Not verified'), '💰 Broker funds: '+(('Available trading balance ₹'+escape(str((evidence.get('funds') or {}).get('available_trading_balance','not observed')))+' (not eligible CNC cash)') if matched else 'Unknown'), '📚 Scrip master: '+('Updated' if master_ok else 'Not verified'), '⚙️ Trading mode: '+escape(self.store.settings()['mode'])+' · '+escape(self.store.product_mode()), '🚦 Next trading session readiness: '+('READY' if recovered else readiness), '📊 <b>Overall result: '+('RECOVERED — NO ACTION REQUIRED' if recovered else 'VERIFIED CHECKS' if ready else 'REVIEW REQUIRED')+'</b>']
         if send is not None:
             key=('dry:' if dry_run else '')+('health:recovery:'+recovery_id if recovered else 'health:'+day)
             delivered=self.deliver(key,'\n'.join(lines),now,resolve=resolve,send=send,html=True)

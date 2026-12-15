@@ -2,25 +2,68 @@ name: Foundation tests
 on:
   push:
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref }}
-          persist-credentials: false
-      - name: Verify exact event revision
-        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Checkout exact event revision (SHA-1 or SHA-256)
+        id: checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${#GITHUB_SHA}" in
+            40) format=sha1 ;;
+            64) format=sha256 ;;
+            *) echo "Unsupported commit object format"; exit 1 ;;
+          esac
+          git init --object-format="$format" .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          header=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$header"
+          git -c "http.extraheader=AUTHORIZATION: basic $header" -c protocol.version=2 fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - run: python -m pip install -r requirements-dev.txt
+      - name: Fetch pinned external strategy and ledger parity references
+        env:
+          REFERENCE_TOKEN: ${{ secrets.TRINITY_REFERENCE_TOKEN || github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/trinity-reference"
+          mkdir -m 700 -p "$dir"
+          for file in trinity_v2_signal.js trinity_ledger.py trinity_auth.py; do
+            curl --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $REFERENCE_TOKEN" -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/darvasboys-lab/Sector-RS-Dashboard/contents/$file?ref=353b8845bbe3c35596481c0b0a30fe1917ca3fba" -o "$dir/$file"
+          done
+          python - "$dir" <<'PY'
+          import hashlib, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          expected = {
+              'trinity_v2_signal.js':'008c4372fd945a133d5eef6e7215ec9c190af2ac',
+              'trinity_ledger.py':'603c1989749217babcdb508c4411bc1cd0745d8d',
+              'trinity_auth.py':'f90f088eaf643464fd01ceaae9009318c30b2d6c',
+          }
+          for name, digest in expected.items():
+              data = (root/name).read_bytes()
+              assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==digest, name
+          PY
+          echo "TRINITY_PARITY_SOURCE=$dir/trinity_v2_signal.js" >> "$GITHUB_ENV"
+          echo "TRINITY_LEDGER_SOURCE=$dir/trinity_ledger.py" >> "$GITHUB_ENV"
       - run: python -m pytest -q -r s --junitxml=pytest-results.xml
       - name: Require zero skipped tests
         run: python -c "import xml.etree.ElementTree as E; r=E.parse('pytest-results.xml'); assert not r.findall('.//skipped'), 'Skipped tests are not a release pass'"
-      - run: python3 -m compileall -q executor scripts
-      - run: node scripts/ui_fixture_test.js
+      - name: Compile Python modules
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: python3 -m compileall -q executor scripts
+      - name: Run offline WebUI fixture
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: node scripts/ui_fixture_test.js
       - run: python scripts/smoke.py

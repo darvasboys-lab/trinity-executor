@@ -73,6 +73,8 @@ class AccountStore:
                     conn.execute("ALTER TABLE preferences ADD COLUMN resume_mode TEXT NOT NULL DEFAULT 'Manual Approval'")
                 if 'settings_generation' not in {r[1] for r in conn.execute('PRAGMA table_info(preferences)')}:
                     conn.execute('ALTER TABLE preferences ADD COLUMN settings_generation INTEGER NOT NULL DEFAULT 0')
+                if 'product_mode' not in {r[1] for r in conn.execute('PRAGMA table_info(preferences)')}:
+                    conn.execute("ALTER TABLE preferences ADD COLUMN product_mode TEXT NOT NULL DEFAULT 'CNC' CHECK(product_mode IN ('CNC','MTF'))")
                 conn.execute("INSERT OR IGNORE INTO preferences(id, mode, capital_paise) VALUES (1, 'Manual Approval', NULL)")
                 conn.execute('CREATE TABLE IF NOT EXISTS secrets (id INTEGER PRIMARY KEY CHECK(id=1), ciphertext BLOB NOT NULL)')
                 if conn.execute('SELECT 1 FROM secrets WHERE id=1').fetchone():
@@ -126,7 +128,13 @@ class AccountStore:
             mode, capital = conn.execute('SELECT mode, capital_paise FROM preferences WHERE id=1').fetchone()
         return {'mode': mode, 'capital_paise': capital}
 
-    def configure(self, *, mode=None, capital_paise=None, credentials=None):
+    def product_mode(self):
+        with self._connection() as conn:
+            return conn.execute('SELECT product_mode FROM preferences WHERE id=1').fetchone()[0]
+
+    def configure(self, *, mode=None, capital_paise=None, credentials=None, product=None):
+        if product is not None and product not in ('CNC','MTF'):
+            raise ValueError('Invalid product mode')
         if mode is not None and mode not in MODES:
             raise ValueError('Invalid trading preference')
         if capital_paise is not None and (type(capital_paise) is not int or not 0 <= capital_paise <= 2**53-1):
@@ -138,8 +146,8 @@ class AccountStore:
             ciphertext = self._cipher().encrypt(credentials)
         with self._connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
-            old_mode,old_capital=conn.execute('SELECT mode,capital_paise FROM preferences WHERE id=1').fetchone()
-            if (mode is not None and mode!=old_mode) or (capital_paise is not None and capital_paise!=old_capital):
+            old_mode,old_capital,old_product=conn.execute('SELECT mode,capital_paise,product_mode FROM preferences WHERE id=1').fetchone()
+            if (mode is not None and mode!=old_mode) or (capital_paise is not None and capital_paise!=old_capital) or (product is not None and product!=old_product):
                 conn.execute('UPDATE preferences SET settings_generation=settings_generation+1 WHERE id=1')
             if mode == 'Paused':
                 conn.execute("UPDATE preferences SET resume_mode=CASE WHEN mode='Paused' THEN resume_mode ELSE mode END, mode='Paused' WHERE id=1")
@@ -147,6 +155,8 @@ class AccountStore:
                 conn.execute('UPDATE preferences SET mode=?, resume_mode=? WHERE id=1', (mode, mode))
             if capital_paise is not None:
                 conn.execute('UPDATE preferences SET capital_paise=? WHERE id=1', (capital_paise,))
+            if product is not None:
+                conn.execute('UPDATE preferences SET product_mode=? WHERE id=1',(product,))
             if ciphertext is not None:
                 conn.execute('INSERT OR REPLACE INTO secrets VALUES (1, ?)', (ciphertext,))
 

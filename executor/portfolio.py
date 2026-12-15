@@ -118,6 +118,34 @@ def delivery_quantity(row):
     return max(0, settled + min(0, movement) - blocked)
 
 
+def starting_holdings_snapshot(journal, client_id, holdings, positions, master):
+    """Verified broker quantities, not purchase history or a fabricated trade."""
+    from .dhan import whole, normalize_delivery
+    from .instruments import resolve
+    if not isinstance(holdings,list) or not isinstance(positions,list):
+        raise ValueError('Broker holdings and positions required')
+    # Do not treat intraday or carried positions as an empty account.
+    for row in positions:
+        if 'netQty' not in row or any(whole(row.get(k,0),signed=True) for k in ('netQty','dayBuyQty','daySellQty','carryForwardBuyQty','carryForwardSellQty')):
+            raise ValueError('Starting holdings require a flat position book')
+    instruments={}
+    for row in holdings:
+        symbol=row.get('tradingSymbol')
+        if not isinstance(symbol,str) or symbol in instruments:
+            raise ValueError('Ambiguous holding symbol')
+        instruments[symbol]=resolve(master,symbol)
+    _,totals=normalize_delivery(holdings,[],instruments)
+    if set(totals)!=set(instruments):
+        raise ValueError('Ambiguous broker holding quantities')
+    snap=journal.ledger.snapshot()
+    actual={r['symbol']:amount(r['quantity']) for r in snap['positions']}
+    rows=[{'symbol':symbol,'quantity':q,'strategy_quantity':actual.get(symbol,0)}
+          for symbol,q in sorted(totals.items()) if q>0]
+    body={'client_id':client_id,'rows':rows,'ledger_revision':snap['revision'],'actual':actual}
+    digest=sha256(canonical(body).encode()).hexdigest()
+    return {'digest':digest,'rows':rows,'ledger_revision':snap['revision'],'empty':not rows}
+
+
 class PortfolioJournal(ExecutionJournal):
     """One account, one journal, one actual portfolio accounting destination.
 
@@ -177,6 +205,47 @@ class PortfolioJournal(ExecutionJournal):
                 quantity=fill['quantity'],price_paise=fill['price_paise'],fees=fees,date=date,
                 sector=ticket['sector'],signal_date=ticket['signal_date'])
             self._stage(db,ref,event,kind='ORDER',version=row[2],final=fee_final,execution_time=stamp)
+
+    def confirm_starting_holdings(self, snapshot, strategy_quantities, *, confirm_empty=False):
+        """Link existing actual ledger history; never invent acquisition dates or fees.
+
+        Personal quantities are exclusions, not execution records. A broker
+        holding alone cannot supply an accurate Trinity purchase/signal history.
+        """
+        rows={r['symbol']:r['quantity'] for r in snapshot['rows']}
+        if set(strategy_quantities)!=set(rows) or any(type(q) is not int or not 0<=q<=rows[s] for s,q in strategy_quantities.items()):
+            raise ValueError('Explicit quantity classification required')
+        if bool(not rows)!=confirm_empty:
+            raise ValueError('Explicit empty-account confirmation required')
+        ledger=self.ledger.snapshot()
+        actual={r['symbol']:r['quantity'] for r in ledger['positions']}
+        if ledger['revision']!=snapshot['ledger_revision'] or actual!={s:q for s,q in strategy_quantities.items() if q}:
+            raise AccountingPending('Existing actual ledger does not match selected strategy quantities')
+        digest=stable_id('web-launch',self.user,snapshot['digest'],strategy_quantities)
+        with self.store._connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            old=db.execute("SELECT import_digest FROM owned_lots WHERE user=? AND kind='IMPORT_MANIFEST'",(self.user,)).fetchone()
+            if old:
+                if old[0]==digest:return digest
+                raise AccountingPending('Launch ownership already confirmed')
+            if db.execute('SELECT 1 FROM owned_lots WHERE user=?',(self.user,)).fetchone():
+                raise AccountingPending('Existing allocations require review')
+            if self.ledger.snapshot()['revision']!=ledger['revision']:
+                raise AccountingPending('Ledger changed')
+            self._stage(db,'__launch_manifest__',{},kind='IMPORT_MANIFEST',digest=digest)
+            for row in ledger['transactions']:
+                if row.get('type') not in ('buy','sell'):continue
+                keys=('type','date','symbol','quantity','price','fees','reference','sector','signalDate')
+                event={k:row[k] for k in keys if k in row}
+                if not all(k in event for k in ('type','date','symbol','quantity','price','fees','reference')):
+                    raise AccountingPending('Incomplete existing ledger history')
+                self._stage(db,stable_id('web-ledger',row['id']),event,kind='IMPORT',existing_id=row['id'],final=False,digest=digest)
+            for symbol,total in rows.items():
+                personal=total-strategy_quantities[symbol]
+                if personal:
+                    self._stage(db,stable_id('web-personal',symbol),{'symbol':symbol,'quantity':personal},kind='PERSONAL',digest=digest)
+            db.execute('UPDATE owned_lots SET synced=1 WHERE user=? AND import_digest=?',(self.user,digest))
+        return digest
 
     def import_verified(self, trades, *, client_id, broker_total, instruments, is_session, personal_lots=(), verified_empty=False):
         """Stage one explicit, account-verified launch manifest, then sync locally.

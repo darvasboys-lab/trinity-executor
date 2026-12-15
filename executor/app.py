@@ -16,7 +16,7 @@ from .account_store import AccountStore
 from .paths import initialize
 from cryptography.fernet import InvalidToken
 from .auth import SessionAuth
-from .dhan import AccountRoute, DhanError, load_account_route, test_connection, token_expiry
+from .dhan import AccountRoute, DhanError, credentials, load_account_route, reader_for_account, routed, test_connection, token_expiry
 from .tickets import TicketJournal, TicketConflict
 from .jobs import Operations, pairing, TelegramSender
 
@@ -59,7 +59,7 @@ class Setup(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     mode: Literal['Manual Approval', 'Automatic', 'Paused'] | None = None
     capital_paise: int | None = Field(default=None, ge=0, le=2**53-1)
-    product: Literal['CNC'] = 'CNC'
+    product: Literal['CNC','MTF'] | None = None
     credentials: Credentials | None = None
     route: RouteSettings | None = None
 
@@ -69,12 +69,19 @@ class Pause(BaseModel):
     paused: bool
 
 
+class HoldingsConfirmation(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    digest: str = Field(pattern=r'^[a-f0-9]{64}$')
+    strategy_quantities: dict[str,int]
+    confirm_empty: bool = False
+
+
 class Approval(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     version: str = Field(pattern=r'^[a-f0-9]{64}$')
 
 
-def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clock=lambda: datetime.now(timezone.utc), auth_dir=None):
+def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clock=lambda: datetime.now(timezone.utc), auth_dir=None, ledger_loader=None):
     app = FastAPI(title='Trinity Executor', version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
 
     dry_run = root is not None and (Path(root) / "DRY_RUN").exists()
@@ -124,7 +131,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
             route_status = {'mode':route.mode,'expected_ip':route.expected_ip,'local_address':route.local_address,'proxy_url':route.proxy}
         except (OSError, ValueError, TypeError, DhanError, InvalidToken):
             pass
-        return {'user':user,**store.settings(),'route':route_status,'product':'CNC','credentials_saved':store.has_credentials(), 'credential_status': credential_status,
+        return {'user':user,**store.settings(),'route':route_status,'product':store.product_mode(),'credentials_saved':store.has_credentials(), 'credential_status': credential_status,
                 'broker_connected':observation['connected'] if observation else None,
                 'operations':ops,'live_enabled':False,'dry_run':dry_run}
 
@@ -161,6 +168,11 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
                     if not submitted.get('client_id'):
                         raise HTTPException(422, 'Save Dhan credentials first')
                     same_client=previous.get('client_id')==submitted['client_id']
+                    if previous.get('client_id') and not same_client:
+                        with store._connection() as db:
+                            for table in ('owned_lots','broker_orders'):
+                                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone() and db.execute('SELECT 1 FROM '+table+' LIMIT 1').fetchone():
+                                    raise HTTPException(409,'Cannot switch broker account after ownership or orders are recorded')
                     payload={**previous, **submitted} if same_client else submitted
                     if same_client and 'access_token' in submitted and submitted['access_token'] != previous.get('access_token'):
                         payload.pop('expiry_time', None)  # old token metadata is not transferable
@@ -193,7 +205,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
                         except FileNotFoundError:peer_route=None
                         if peer_route and (peer_route.client_id==payload['client_id'] or (route and peer_route.expected_ip==route.expected_ip)):
                             raise HTTPException(409, 'Client ID and expected IP must be distinct')
-                store.configure(mode=body.mode, capital_paise=body.capital_paise,
+                store.configure(mode=body.mode, capital_paise=body.capital_paise, product=body.product,
                                 credentials=json.dumps(payload).encode() if payload else None)
                 if payload:
                     Operations(store).connection(clock(),connected=None,evidence={'reason':'Credentials updated; verify connection'},generation=TicketJournal(store).context()['settings_generation'])
@@ -230,6 +242,67 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
         except Exception:
             return JSONResponse({'user': user, 'connected': False, 'reason': 'private_settings_unavailable'}, status_code=503)
 
+    def starting_snapshot(store):
+        from .portfolio import PortfolioJournal, starting_holdings_snapshot
+        from .trinity_source import actual_snapshot, module_at, private
+        from .instruments import parse_master
+        if ledger_loader is not None:
+            ledger=ledger_loader(store.db.parent.name)
+        else:
+            app_path=os.environ.get('TRINITY_EXECUTOR_ACTIVE_APP')
+            accounts=os.environ.get('TRINITY_EXECUTOR_ACCOUNTS')
+            if not app_path or not accounts:
+                raise ValueError('Existing ledger paths required')
+            base=Path(accounts).absolute()
+            user=store.db.parent.name
+            replay=module_at(Path(app_path).resolve(strict=True)/'trinity_ledger.py','executor_web_ledger').replay
+            class ReadOnlyLedger:
+                home=base/user
+                def snapshot(self):
+                    return actual_snapshot(base,user,replay)
+            ledger=ReadOnlyLedger()
+        cfg=credentials(store)
+        route=routed(store,cfg,None)
+        route.observation()  # no broker contact on an unverified egress
+        reader=reader_for_account(store)
+        journal=PortfolioJournal(store,ledger)
+        holdings=reader.holdings()
+        positions=reader.positions()
+        master=None
+        if holdings:
+            master_path=store.db.parent.parent.parent/'data'/'scrip_master.csv'
+            private(master_path)
+            master=parse_master(master_path.read_text(encoding='utf-8-sig'))
+        return journal,starting_holdings_snapshot(journal,cfg['client_id'],holdings,positions,master)
+
+    @app.post(PREFIX + '/starting-holdings/fetch')
+    def fetch_starting_holdings(request: Request):
+        user,store=account(request,True)
+        if dry_run:raise HTTPException(409,'Verification-only account')
+        try:
+            with store.setup_lock():
+                _,snapshot=starting_snapshot(store)
+            return {'user':user,**snapshot}
+        except Exception:
+            raise HTTPException(503,'Starting holdings or existing ledger unavailable; check route and reviewed master') from None
+
+    @app.post(PREFIX + '/starting-holdings/confirm')
+    def confirm_starting_holdings(request: Request, body: HoldingsConfirmation):
+        user,store=account(request,True)
+        if dry_run:raise HTTPException(409,'Verification-only account')
+        try:
+            with store.setup_lock():
+                journal,snapshot=starting_snapshot(store)
+                if snapshot['digest']!=body.digest:
+                    raise HTTPException(409,'Holdings changed; fetch again')
+                journal.confirm_starting_holdings(snapshot,body.strategy_quantities,confirm_empty=body.confirm_empty)
+            return {'user':user,'confirmed':True}
+        except HTTPException:raise
+        except (ValueError,KeyError,TypeError):
+            raise HTTPException(409,'Tags must match existing actual strategy ledger. Record any missing actual trades in Trinity, then fetch again.') from None
+        except Exception:
+            raise HTTPException(503,'Unable to verify starting holdings') from None
+
     @app.get(PREFIX + '/plan')
     def get_plan(request: Request):
         user, store = account(request)
@@ -245,6 +318,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
         user, store = account(request, True)
         if dry_run: raise HTTPException(409, 'Verification tickets cannot be approved')
         try:
+            if store.product_mode()=='MTF':raise HTTPException(409,'MTF offline preview only')
             return TicketJournal(store).approve(body.version, clock())
         except TicketConflict as exc:
             raise HTTPException(409, str(exc)) from None

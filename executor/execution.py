@@ -48,6 +48,7 @@ def phase10_authorization(store):
 # A future separately audited release must bind this constant to its reviewed
 # commit. No environment variable, HTTP request or marker alone can unlock it.
 LIVE_CNC_RELEASE = None
+LIVE_MTF_RELEASE = None  # no live MTF adapter in this release
 
 
 def route_fingerprint(store):
@@ -82,11 +83,46 @@ def cnc_authorization(store, *, fixture_release=None):
                 marker=root/'DRY_RUN';_check_file(marker)
                 enabled=(root.parent.name=='rehearsal' and marker.read_text()=='trinity-isolated-verification-v1\n' and data['release_sha']==fixture_release)
             else:
-                enabled=bool(not rehearsal and LIVE_CNC_RELEASE and data['release_sha']==LIVE_CNC_RELEASE)
+                enabled=bool(not rehearsal and store.product_mode()=='CNC' and LIVE_CNC_RELEASE and data['release_sha']==LIVE_CNC_RELEASE)
             if enabled:evidence='FIXTURE_APPROVED' if fixture_release is not None else 'APPROVED'
         except Exception:pass
     return {'enabled':enabled,'phase':10 if enabled else 9,'authorization_evidence':evidence,
             'reason':'FIXTURE_ONLY' if enabled and fixture_release else 'APPROVED' if enabled else 'PHASE_09_HARD_LOCK'}
+
+
+def mtf_authorization(store, *, fixture_release=None):
+    """Separate per-account route-bound authorization; offline fixture only."""
+    if store.product_mode()!='MTF' or not fixture_release:
+        return {'enabled':False,'reason':'PHASE_11_HARD_LOCK'}
+    from .account_store import _check_file
+    from .dhan import credentials
+    root=store.db.parent.parent.parent
+    try:
+        path=store.db.parent/'LIVE_MTF_APPROVED.local.json'
+        marker=root/'DRY_RUN'
+        _check_file(marker);_check_file(path)
+        if path.stat().st_size>4096:raise ValueError('Invalid authorization')
+        data=json.loads(path.read_text())
+        cfg=credentials(store)
+        valid=(root.parent.name=='rehearsal' and marker.read_text()=='trinity-isolated-verification-v1\n'
+            and set(data)=={'phase','user','client_id','route_sha256','release_sha','approved'}
+            and data['phase']==11 and data['user']==store.db.parent.name and data['client_id']==cfg['client_id']
+            and data['route_sha256']==route_fingerprint(store) and data['release_sha']==fixture_release
+            and data['approved'] is True)
+        return {'enabled':bool(valid),'reason':'FIXTURE_ONLY' if valid else 'PHASE_11_HARD_LOCK'}
+    except Exception:
+        return {'enabled':False,'reason':'PHASE_11_HARD_LOCK'}
+
+
+def mtf_payload(store,ticket,correlation,client_id,tick,*,transport=None,fixture_release=None):
+    """Pure offline wire-format exercise; never transmits an order."""
+    import httpx
+    from .dhan import credentials
+    if not isinstance(transport,httpx.MockTransport) or not mtf_authorization(store,fixture_release=fixture_release)['enabled']:
+        raise PermissionError('PHASE_11_HARD_LOCK')
+    if ticket.get('product')!='MTF' or ticket.get('user')!=store.db.parent.name or client_id!=credentials(store)['client_id']:
+        raise ValueError('Foreign or invalid MTF ticket')
+    return {**payload(dict(ticket,product='CNC'),correlation,client_id,tick),'productType':'MTF'}
 
 
 def payload(ticket, correlation, client_id, tick):
@@ -138,6 +174,7 @@ class ExecutionJournal(TicketJournal):
         No network call is performed inside this transaction.
         """
         now=self._clock(now)
+        if self.store.product_mode()!='CNC':raise TicketConflict('MTF offline preview only')
         if not time(15,20)<=now.time()<time(15,25):
             raise TicketConflict('Outside submission window')
         with self.store._connection() as db:

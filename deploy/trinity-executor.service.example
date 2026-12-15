@@ -12,6 +12,8 @@ ExecStart=@HOME@/Trinity/executor/.venv/bin/python -m executor
 Environment="TRINITY_PUBLIC_ORIGIN=@PUBLIC_HTTPS_ORIGIN@"
 Environment="TRINITY_AUTH_DIR=@HOME@/Trinity/v2/auth"
 Environment="TRINITY_EXECUTOR_ROOT=@HOME@/Trinity/executor"
+Environment="TRINITY_EXECUTOR_ACTIVE_APP=@HOME@/Trinity/v2/current/app"
+Environment="TRINITY_EXECUTOR_ACCOUNTS=@HOME@/Trinity/v2/accounts"
 UMask=0077
 Restart=on-failure
 RestartSec=3
