@@ -95,12 +95,12 @@ def test_t04_messages_and_dry_run_namespace(env):
     event=dict(user='udit',symbol='ABC',order_ref='order1',filled=60,remaining=40,timestamp='2026-12-15T15:25:00+05:30',status='PARTIAL',cancel_state='NOT_REQUESTED')
     cutoff=NOW+timedelta(minutes=15)
     u.incomplete_sell(event,cutoff,resolve=resolve,send=send)
-    assert 'Filled 60/100' in calls[-1][1] and 'Remaining 40' in calls[-1][1] and 'Cancellation NOT_REQUESTED' in calls[-1][1]
+    assert 'Filled 60/100' in calls[-1][1] and 'Remaining 40' in calls[-1][1] and 'Cancellation Not Requested' in calls[-1][1]
     with pytest.raises(ValueError):a.incomplete_sell(event,cutoff,resolve=resolve,send=send)
     with pytest.raises(ValueError):u.incomplete_sell({**event,'remaining':0},cutoff,resolve=resolve,send=send)
     plan.update(orders=[dict(side='SELL',symbol='ABC',quantity=100,filled=70,state='CANCELLED',cancel_state='CONFIRMED')],accounting=dict(pending_count=1,provisional_fee_symbols=['ABC']))
     assert u.closing_message(plan,NOW+timedelta(minutes=20),resolve=resolve,send=send)
-    assert 'filled 70/100' in calls[-1][1] and 'Accounting pending: 1' in calls[-1][1]
+    assert 'filled 70/100' in calls[-1][1] and 'Pending Reconciliation: 1' in calls[-1][1]
     assert all(c=='101' for c,_ in calls)
 
 
@@ -274,7 +274,7 @@ def test_unfunded_three_gems_telegram_message(env):
     message=calls[0]
     assert 'Three Gems' in message and all(s in message for s in ('GEM1','GEM2','GEM3'))
     assert '₹20,000.00' in message and message.count('Qty 0')==3 and '₹6,666.66' in message
-    assert 'Awaiting actual portfolio funding' in message and 'No eligible BUY or SELL tickets' in message
+    assert 'Awaiting strategy funding' in message and 'No eligible BUY or SELL tickets' in message
 
 
 def test_adjusted_advisory_in_ticket_message_and_job_result(env):

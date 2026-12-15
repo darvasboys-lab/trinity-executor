@@ -56,7 +56,7 @@ def assert_png(call,dry):
         assert warm[0]>warm[2] and warm[2]<b
     with Image.open(BytesIO(png)) as image:
         image.verify()
-    assert ('[DRY RUN]' in caption)==dry and '\n' not in caption
+    assert (not dry or '[TEST MODE]' in caption) and '[DRY RUN]' not in caption and '\n' not in caption
 
 @pytest.mark.parametrize('dry',[False,True])
 def test_four_cards_and_dedup(ops,dry):
@@ -90,7 +90,7 @@ def test_health_readiness(ops,changes,master,expected):
     assert ('REVIEW REQUIRED' in summary['readiness'])!=expected
     portal=ev['broker_ip_registration_verified']
     note='Verified' if portal is True else 'Mismatch' if portal is False else 'Manual check in Dhan portal'
-    assert 'Portal IP whitelist: '+note in send.calls[0][2]
+    assert 'Dhan IP Registration: '+note in send.calls[0][2]
 
 @pytest.mark.parametrize('failure',['render','reject','unknown'])
 def test_fallback_and_uncertain_delivery(ops,monkeypatch,failure):
@@ -169,7 +169,7 @@ def test_royal_gold_polish_preserves_canvas_and_values():
     obs=dict(funds={'eligible_strategy_cash_paise':100000},
              holdings=[dict(symbol='GEM2',quantity=2)])
     card,caption=jobs._closing_card(p,NOW,True,obs)
-    assert ('holdings','Active Holdings',['GEM2 × 2']) in card['sections']
+    assert ('holdings','Strategy Holdings',['GEM2 × 2']) in card['sections']
     png=jobs.render_royal_gold(card)
     assert_png(('photo','101',png,caption),True)
     assert png==jobs.render_royal_gold(card)
@@ -217,3 +217,12 @@ def test_mobile_cash_does_not_invent_balance():
     del p['available_trading_balance']
     card,_=jobs._ticket_card(p,NOW,True)
     assert next(x for x in card['sections'] if x[0]=='capital')[2][1][3] is None
+
+
+def test_professional_display_labels_preserve_unknown_codes():
+    assert jobs._display_order_state('ACK') == 'Broker Accepted'
+    assert jobs._display_order_state('FILLED') == 'Filled'
+    assert jobs._display_order_state('UNKNOWN') == 'Unconfirmed'
+    assert jobs._display_order_state('BROKER_NEW_CODE') == 'BROKER_NEW_CODE'
+    assert jobs._display_cancel_state('NOT_REQUESTED') == 'Not Requested'
+    assert jobs._display_reason('Awaiting actual portfolio funding') == 'Awaiting strategy funding'

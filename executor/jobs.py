@@ -409,6 +409,35 @@ def render_royal_gold(card):
     return out.getvalue()
 
 
+def _display_order_state(value):
+    """Presentation only; retain unrecognized codes for diagnosis."""
+    return {'PREVIEW':'Preview','APPROVED':'Approved','CLAIMED':'Submitting',
+            'ACK':'Broker Accepted','UNKNOWN':'Unconfirmed','PARTIAL':'Partial Fill',
+            'FILLED':'Filled','REJECTED':'Rejected','CANCEL_PENDING':'Cancel Pending',
+            'CANCELLED':'Cancelled','EXPIRED':'Expired','NOT_SENT':'Not Submitted'}.get(value,value)
+
+
+def _display_cancel_state(value):
+    return {'NONE':'Not Requested','NOT_REQUESTED':'Not Requested','PENDING':'Pending',
+            'UNKNOWN':'Unconfirmed','CANCELLED':'Cancelled','FAILED':'Failed'}.get(value,value)
+
+
+def _display_reason(value):
+    return {'Awaiting actual portfolio funding':'Awaiting strategy funding',
+            'Awaiting verified Dhan cash allocation':'Awaiting verified cash allocation',
+            'Verified eligible cash unavailable':'Eligible cash unverified',
+            'Insufficient eligible cash after fees/reservations':'Insufficient cash after charges and reservations',
+            'Insufficient eligible cash or configured allocation after reservations':'Insufficient eligible capital after reservations',
+            'Verified executable quote/instrument unavailable':'Verified price or instrument data unavailable',
+            'Verified executable quote unavailable':'Verified trading price unavailable',
+            'Verified sellable ownership or quote unavailable':'Sellable quantity or price unverified',
+            'Outstanding SELL still committed':'Outstanding sell order',
+            'Slot, symbol or sector already committed':'Position or sector allocation limit reached',
+            'Verified sizing risk unavailable':'Position sizing not verified',
+            'Verified equity unavailable':'Strategy equity unverified',
+            'Invalid upper circuit or limit evidence':'Exchange price limits unverified'}.get(value,value)
+
+
 def _card_base(title,user,now,dry_run,*,product='CNC',footer='Trinity Momentum V2.0 · Verify current broker status.'):
     return dict(title=title,user=user,dry_run=dry_run,
                 meta=now.astimezone(IST).strftime('%d %b %Y · %H:%M IST')+' · '+str(product),
@@ -416,7 +445,7 @@ def _card_base(title,user,now,dry_run,*,product='CNC',footer='Trinity Momentum V
 
 
 def _caption(user,dry_run,label,details):
-    return ('[DRY RUN] ' if dry_run else '')+label+' ('+user.capitalize()+') · '+details
+    return ('[TEST MODE] ' if dry_run else '')+label+' ('+user.capitalize()+') · '+details
 
 
 def _with_card_account(result,store):
@@ -431,7 +460,7 @@ def _with_card_account(result,store):
         card['live_authorized']=cnc_authorization(store)['enabled'] is True
     except Exception:
         card['live_authorized']=False
-    if _card_mode(card)=='TEST MODE' and not caption.startswith(('[DRY RUN]','[TEST MODE]')):
+    if _card_mode(card)=='TEST MODE' and not caption.startswith('[TEST MODE]'):
         caption='[TEST MODE] '+caption
     return card,caption
 
@@ -451,28 +480,28 @@ def _ticket_card(plan,now,dry_run):
     from .tickets import paise
     m=Operations._money
     c=_card_base('15:10 TICKET PREVIEW',plan['user'],now,dry_run,product=plan.get('product','CNC'),
-                 footer=str(plan['mode'])+' · Review preview only; no order submitted by this message.')
+                 footer=str(plan['mode'])+' · Execution preview only; no order submitted.')
     adjusted=plan.get('adjustedSymbols',[])
-    if adjusted:c['sections'].append(('advisory','Adjusted-price advisory',', '.join(adjusted)+' · Verified feed accepted'))
+    if adjusted:c['sections'].append(('advisory','Adjusted-price advisory',', '.join(adjusted)+' · Verified price data accepted'))
     rows=[]
     for r in plan.get('recommendations',[]):
         cmp='₹'+str(r['reference_cmp']) if r.get('reference_cmp') is not None else 'Not observed'
         budget=m(r.get('effective_allocation_paise',r.get('intended_allocation_paise')))
-        rows.append(([r['symbol'],r['sector'],cmp,budget,str(r['quantity'])],r.get('reason') if not r['quantity'] else None))
+        rows.append(([r['symbol'],r['sector'],cmp,budget,str(r['quantity'])],_display_reason(r.get('reason')) if not r['quantity'] else None))
     c['sections'].append(('table','Three Gems / BUY Recommendations',
                           ['Symbol','Sector','Live CMP','Budget','Qty'],[238,270,204,238,142],rows,'No recommendations observed'))
     rows=[]
     for t in plan['tickets']:
         est=m(t['quantity']*paise(t['limit_price'])+t.get('fee_reserve_paise',0)) if t['side']=='BUY' and t.get('limit_price') else '—'
         rows.append(([(t['side'],'green' if t['side']=='BUY' else 'red'),str(t['symbol'])+' × '+str(t['quantity']),
-                      unescape(Operations._order_type(t)),(t['state'],'green' if t['state']=='APPROVED' else 'amber'),est],None))
+                      unescape(Operations._order_type(t)),(_display_order_state(t['state']),'green' if t['state']=='APPROVED' else 'amber'),est],None))
     c['sections'].append(('table','Tickets',['Side','Symbol × Qty','Order terms','State','Est. cost'],
                           [104,235,310,206,237],rows,'No eligible BUY or SELL tickets today'))
     c['sections'].append(('capital','Capital & allocation',[
-        ('Effective Budget',m(plan.get('eligible_buy_cash_paise')),'gold',
-         'Configured allocation '+m(plan.get('allocated_capital_paise'))+' · Reserved '+m(plan.get('reserved_buy_paise'))),
-        ('Verified Dhan CNC Cash',m(plan.get('broker_cash_cap_paise')),None,_cash_note(plan.get('available_trading_balance'),plan.get('broker_cash_cap_paise')))]))
-    caption=_caption(plan['user'],dry_run,'15:10 Preview',f"{len(plan['tickets'])} tickets · Eligible {m(plan.get('eligible_buy_cash_paise'))} · {plan['mode']}")
+        ('Eligible Buy Budget',m(plan.get('eligible_buy_cash_paise')),'gold',
+         'Target Capital '+m(plan.get('allocated_capital_paise'))+' · Reserved Cash '+m(plan.get('reserved_buy_paise'))),
+        ('Verified CNC Cash',m(plan.get('broker_cash_cap_paise')),None,_cash_note(plan.get('available_trading_balance'),plan.get('broker_cash_cap_paise')))]))
+    caption=_caption(plan['user'],dry_run,'15:10 Ticket Preview',f"{len(plan['tickets'])} tickets · Eligible Buy Budget {m(plan.get('eligible_buy_cash_paise'))} · {plan['mode']}")
     return c,caption
 
 
@@ -494,11 +523,11 @@ def _health_card(user,now,dry_run,evidence,summary,matched,route_ok,ready,recove
     master=status(summary['master_ok'],'Updated')
     through=summary['expiry_through_next_session']
     c['sections'].append(('tiles','Connection & readiness',2,[
-        ('Dhan Auth',*auth),('TOTP Token Renewal',*renewal),('Account Identity',*identity),('Static Egress IP',*route),
-        ('Token Expiration · '+('Valid past 15:35 IST' if through else 'Not verified'),expiry_label,'green' if through else 'amber'),
-        ('Scrip Master',*master),('Broker Funds · not eligible CNC cash',funds,None),('Trading Mode',mode+' · '+product,None)]))
-    c['sections'].append(('advisory' if portal_note!='Verified' else 'note','Portal IP whitelist',portal_note))
-    return c,_caption(user,dry_run,'17:00 Dhan Health',result+' · Token valid till '+expiry_label)
+        ('Authentication',*auth),('Token Renewal',*renewal),('Account Identity',*identity),('Observed Public IP',*route),
+        ('Token Validity · '+('Valid past 15:35 IST' if through else 'Not verified'),expiry_label,'green' if through else 'amber'),
+        ('Instrument Master',*master),('Broker Balance · not verified CNC cash',funds,None),('Trading Mode',mode+' · '+product,None)]))
+    c['sections'].append(('advisory' if portal_note!='Verified' else 'note','Dhan IP Registration',portal_note))
+    return c,_caption(user,dry_run,'17:00 Broker Health',result+' · Token Valid Until '+expiry_label)
 
 
 def _closing_card(plan,now,dry_run,obs):
@@ -506,19 +535,19 @@ def _closing_card(plan,now,dry_run,obs):
     c=_card_base('15:30 CLOSING REPORT',plan['user'],now,dry_run)
     rows=[]
     for r in plan.get('orders',[]):
-        rows.append(([(r['side'],'green' if r['side']=='BUY' else 'red'),r['symbol'],f"{r['filled']}/{r['quantity']}",(r['state'],'green' if r['state']=='FILLED' else 'red' if r['state']=='REJECTED' else 'amber'),r['cancel_state']],None))
+        rows.append(([(r['side'],'green' if r['side']=='BUY' else 'red'),r['symbol'],f"{r['filled']}/{r['quantity']}",(_display_order_state(r['state']),'green' if r['state']=='FILLED' else 'red' if r['state']=='REJECTED' else 'amber'),_display_cancel_state(r['cancel_state'])],None))
     c['sections'].append(('table','Orders',['Side','Symbol','Filled / Qty','State','Cancel State'],[130,245,200,245,272],rows,'No recorded orders'))
     a=plan.get('accounting');cash=m((obs.get('funds') or {}).get('eligible_strategy_cash_paise'))
-    c['sections'].append(('tiles','Ledger summary',3,[
-        ('Ledger Sync',f"Pending: {a['pending_count']}" if a else 'Not observed','amber' if a and a['pending_count'] else None),
-        ('Provisional Charges',(', '.join(a.get('provisional_fee_symbols',[])) or 'None') if a else 'Not observed',None),
+    c['sections'].append(('tiles','Accounting & Reconciliation',3,[
+        ('Pending Reconciliation',f"Pending: {a['pending_count']}" if a else 'Not observed','amber' if a and a['pending_count'] else None),
+        ('Estimated Charges',(', '.join(a.get('provisional_fee_symbols',[])) or 'None') if a else 'Not observed',None),
         ('Eligible Strategy Cash',cash,None)]))
     holdings=obs.get('holdings')
-    c['sections'].append(('holdings','Active Holdings',([f"{h['symbol']} × {h['quantity']}" for h in holdings] or ['None']) if holdings is not None else ['Not observed']))
+    c['sections'].append(('holdings','Strategy Holdings',([f"{h['symbol']} × {h['quantity']}" for h in holdings] or ['None']) if holdings is not None else ['Not observed']))
     c['sections'].append(('capital','Capital & allocation',[
-        ('Effective Budget',m(plan.get('eligible_buy_cash_paise')),'gold',None),
-        ('Verified Dhan CNC Cash',m((obs.get('funds') or {}).get('eligible_broker_cash_paise')),None,None)]))
-    return c,_caption(plan['user'],dry_run,'15:30 Closing',f"{len(rows)} orders · Cash {cash}")
+        ('Eligible Buy Budget',m(plan.get('eligible_buy_cash_paise')),'gold',None),
+        ('Verified CNC Cash',m((obs.get('funds') or {}).get('eligible_broker_cash_paise')),None,None)]))
+    return c,_caption(plan['user'],dry_run,'15:30 Closing Report',f"{len(rows)} orders · Cash {cash}")
 
 
 def _order_card(r,execution,now,dry_run):
@@ -531,15 +560,15 @@ def _order_card(r,execution,now,dry_run):
     c['account']=unescape(Operations._mask(r.get('client_id')))
     c['banner']=(str(r['symbol'])+(' · '+str(r.get('exit_reason') or 'Verified exit') if closed else ''),'gold' if closed else 'green')
     tiles=[('Side',r['side'],'green' if r['side']=='BUY' else 'red'),('Product',r.get('product','CNC'),None),
-           ('Filled Qty',f"{r['filled']}/{r['quantity']}",'green'),('Execution Price',f'₹{price:,.2f}',None),
+           ('Filled Quantity',f"{r['filled']}/{r['quantity']}",'green'),('Execution Price',f'₹{price:,.2f}',None),
            ('Trade Value',m(value),None),('Account',unescape(Operations._mask(r.get('client_id'))),None)]
     if closed:
         pnl=execution['gross_realized_paise']
         tiles.extend([('Entry Price','₹'+str(execution['entry_price']),None),
                       ('Gross Realized P&L',Operations._signed_money(pnl),'green' if pnl>=0 else 'red')])
     elif r['side']=='BUY':tiles.append(('Limit Price','₹'+str(r['limit_price']),None))
-    else:c['footer']='Position closure awaits actual ledger verification.'
-    c['sections'].append(('tiles','Verified receipt',2,tiles))
+    else:c['footer']='Position closure pending trade reconciliation.'
+    c['sections'].append(('tiles','Execution Receipt',2,tiles))
     return c,_caption(r['user'],dry_run,'Position Closed' if closed else 'Order Executed',f"{r['side']} {r['symbol']} × {r['filled']} · {m(value)}")
 
 
@@ -733,7 +762,7 @@ class Operations:
     @staticmethod
     def _order_type(t):
         if t['side']=='SELL' and t.get('order_type','MARKET')=='MARKET':
-            return 'MARKET (Ref ₹'+escape(str(t.get('reference_cmp') or 'not observed'))+')'
+            return 'MARKET (Reference ₹'+escape(str(t.get('reference_cmp') or 'not observed'))+')'
         return 'Limit ₹'+escape(str(t.get('limit_price') or 'not observed'))+' (+2%)'
 
     @staticmethod
@@ -745,41 +774,41 @@ class Operations:
             raise ValueError('Foreign or stale ticket plan')
         user=escape(self.user.capitalize());mode=escape(plan['mode']);at=now.astimezone(IST)
         lines=[self._header(f'📋 <b>TRINITY EXECUTOR — 15:10 Ticket Preview ({user})</b>',dry_run),
-               '📊 <b>Trade Details</b>',f"Session {at.strftime('%d %b %Y')} | {escape(plan.get('product','CNC'))}"]
+               '📊 <b>Execution Details</b>',f"Session {at.strftime('%d %b %Y')} | {escape(plan.get('product','CNC'))}"]
         adjusted=plan.get('adjustedSymbols',[])
         if adjusted:
             shown=', '.join(escape(s) for s in adjusted[:20])
             if len(adjusted)>20:shown+=f' (+{len(adjusted)-20} more)'
-            lines.append('ℹ️ Adjusted-price advisory: '+shown+' · Verified feed accepted')
+            lines.append('ℹ️ Adjusted-price advisory: '+shown+' · Verified price data accepted')
         recommendations=plan.get('recommendations',[])
         if recommendations:
             lines.append('💎 <b>Three Gems — BUY recommendations</b> · signal '+escape(str(plan.get('signal_date') or 'Not observed')))
             for r in recommendations:
                 cmp='₹'+escape(str(r['reference_cmp'])) if r.get('reference_cmp') is not None else 'Not observed'
                 budget=r.get('effective_allocation_paise',r.get('intended_allocation_paise'))
-                lines.append(f"<b>{escape(r['symbol'])}</b> · {escape(r['sector'])} · CMP {cmp} · Budget {self._money(budget)} · Qty {r['quantity']}")
-                if r.get('reason'):lines.append('↳ '+escape(r['reason']))
+                lines.append(f"<b>{escape(r['symbol'])}</b> · {escape(r['sector'])} · Reference Price {cmp} · Budget {self._money(budget)} · Qty {r['quantity']}")
+                if r.get('reason'):lines.append('↳ '+escape(_display_reason(r['reason'])))
         if 'allocated_capital_paise' in plan:
-            lines.append('Configured allocation: '+self._money(plan['allocated_capital_paise']))
+            lines.append('Target Capital: '+self._money(plan['allocated_capital_paise']))
         if 'broker_cash_cap_paise' in plan:
-            lines.append('Verified Dhan CNC cash: '+self._money(plan['broker_cash_cap_paise']))
+            lines.append('Verified CNC Cash: '+self._money(plan['broker_cash_cap_paise']))
         if 'strategy_ledger_cash_paise' in plan:
-            lines.append('Recorded strategy cash: '+self._money(plan['strategy_ledger_cash_paise']))
+            lines.append('Recorded Strategy Cash: '+self._money(plan['strategy_ledger_cash_paise']))
         if plan.get('proposed_allocation_paise'):
-            lines.append('Verified cash for allocation: '+self._money(plan['proposed_allocation_paise'])+' (preview; not yet recorded)')
+            lines.append('Proposed Strategy Allocation: '+self._money(plan['proposed_allocation_paise'])+' (preview; not yet recorded)')
         for t in plan['tickets']:
-            line=f"{escape(t['side'])} {escape(t['symbol'])} × {escape(str(t['quantity']))} · <b>{escape(t.get('product','CNC'))}</b> · {self._order_type(t)} · {escape(t['state'])}"
+            line=f"{escape(t['side'])} {escape(t['symbol'])} × {escape(str(t['quantity']))} · <b>{escape(t.get('product','CNC'))}</b> · {self._order_type(t)} · {escape(_display_order_state(t['state']))}"
             if t['side']=='BUY' and t.get('limit_price'):
                 from .tickets import paise
                 line+=' · Est. '+self._money(t['quantity']*paise(t['limit_price'])+t.get('fee_reserve_paise',0))
             lines.append(line)
-        lines.append('Eligible Cash: '+self._money(plan.get('eligible_buy_cash_paise'))+' · Reserved: '+self._money(plan.get('reserved_buy_paise')))
+        lines.append('Eligible Buy Budget: '+self._money(plan.get('eligible_buy_cash_paise'))+' · Reserved Cash: '+self._money(plan.get('reserved_buy_paise')))
         if not plan['tickets']:lines.append('No eligible BUY or SELL tickets today.')
         elif plan['mode']=='Automatic':lines.append('🟡 <b>Status: TEST Mode · automatic preparation only</b>' if dry_run else '🟢 <b>Status: Scheduled for Automatic Execution</b>')
         elif plan['mode']=='Manual Approval':lines.append('🟡 <b>Status: Awaiting Manual Approval</b>' if any(t['state']!='APPROVED' for t in plan['tickets']) else '🟢 <b>Status: Manual Approval Recorded</b>')
         else:lines.append('⏸ <b>Status: Paused</b>')
         lines.append(f"⚙️ Mode: {mode} · 🕒 Preview Generated: {at.strftime('%H:%M:%S')} IST")
-        lines.append('TEST Mode — no approval or order sent to Dhan.' if dry_run else 'Review current version in Royal Gold. No order submitted by this message.')
+        lines.append('TEST Mode — no approval or order sent to Dhan.' if dry_run else 'Review the current ticket in Executor. This notification does not submit an order.')
         batch=sha256(json.dumps({'mode':plan['mode'],'adjustedSymbols':adjusted,'recommendations':recommendations,'allocation':plan.get('allocated_capital_paise'),'eligible_cash':plan.get('eligible_buy_cash_paise'),'broker_cash':plan.get('broker_cash_cap_paise'),'ledger_cash':plan.get('strategy_ledger_cash_paise'),'proposed_allocation':plan.get('proposed_allocation_paise'),'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','reference_cmp','order_type','state')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
         return self.deliver(('dry:' if dry_run else '')+'ticket:'+plan['trade_date']+':'+batch,'\n'.join(lines),now,resolve=resolve,send=send,html=True,card=lambda:_with_card_account(_ticket_card(plan,now,dry_run),self.store))
 
@@ -797,13 +826,13 @@ class Operations:
         if r['user']!=self.user or r['state'] not in ('ACK','UNKNOWN','REJECTED','FILLED'):
             return False
         status=r['state'];symbol=escape(r['symbol']);mode=escape(r['mode']);user=escape(self.user.capitalize())
-        lines=[self._header(f'✅ <b>Trade Order Processed: {symbol}</b>',dry_run),'📊 <b>Trade Details</b>',
+        lines=[self._header(f'✅ <b>Order Status: {symbol}</b>',dry_run),'📊 <b>Execution Details</b>',
                f"Action {escape(r['side'])} | <b>{escape(r.get('product','CNC'))}</b> · Quantity {escape(str(r['quantity']))}",
                'Order Type: '+('MARKET' if r.get('order_type')=='MARKET' else 'LIMIT @ ₹'+escape(str(r['limit_price']))),
                'Account: '+self._mask(r.get('client_id'))]
-        if status=='ACK':lines.extend(['⏳ <b>Status: Order Submitted</b>','Awaiting Dhan execution confirmation.'])
+        if status=='ACK':lines.extend(['⏳ <b>Status: Order Submitted</b>','Accepted for processing; fill confirmation pending.'])
         elif status=='REJECTED':lines.extend(['❌ <b>Status: Order Rejected</b>','Dhan did not acknowledge; no automatic retry today.'])
-        elif status=='UNKNOWN':lines.extend(['⚠️ <b>Status: Submission Unconfirmed</b>','Broker response uncertain; reconciling via correlation ID.'])
+        elif status=='UNKNOWN':lines.extend(['⚠️ <b>Status: Submission Unconfirmed</b>','Submission status unconfirmed; broker reconciliation in progress.'])
         else:
             if r['filled']!=r['quantity'] or not execution or execution.get('filled')!=r['quantity'] or type(execution.get('trade_value_paise')) is not int:
                 return False
@@ -812,7 +841,7 @@ class Operations:
                 lines.extend(['Entry Price: ₹'+escape(str(execution['entry_price'])),f"🏁 <b>Status: Position Closed ({escape(str(r.get('exit_reason') or 'Verified exit'))})</b>",f"Exit Filled {r['filled']}/{r['quantity']} (Open Quantity: 0)",f'Exit Price ₹{price:,.2f}', 'Exit Trade Value '+self._money(value),'Gross Realized P&amp;L '+self._signed_money(execution['gross_realized_paise'])])
             else:
                 lines.extend(['✅ <b>Status: Order Executed</b>',f"Filled: {r['filled']}/{r['quantity']}",f'Execution Price ₹{price:,.2f}','Trade Value '+self._money(value)])
-                if r['side']=='SELL':lines.append('Position closure awaits actual ledger verification.')
+                if r['side']=='SELL':lines.append('Position closure pending trade reconciliation.')
                 else:lines.append('Limit Price: ₹'+escape(str(r['limit_price'])))
         submitted=r.get('submitted_at')
         label='Observed';at=now.astimezone(IST)
@@ -841,9 +870,9 @@ class Operations:
             raise ValueError('Invalid incomplete SELL event')
         symbol=escape(event['symbol']);user=escape(self.user.capitalize())
         text=self._header(f'🚨 <b>TRINITY EXECUTOR — SELL Incomplete at 15:25 Cutoff: {symbol}</b>',dry_run)
-        text+=(f"\n{user} · SELL incomplete · {escape(event['timestamp'])}\n📊 <b>Trade Details</b>\nAction SELL | CNC · Quantity {event['filled']+event['remaining']}\nFilled {event['filled']}/{event['filled']+event['remaining']} · Remaining {event['remaining']}\nOrder Ref: {escape(str(event['order_ref']))}\nOrder Status {escape(event['status'])} · Cancellation {escape(event['cancel_state'])}\n⚠️ <b>Status: Cutoff Snapshot — Manual Verification Required</b>\nCutoff snapshot: later fills may change this status. Check current broker status before any manual action. Do not overlap while cancellation is unconfirmed.")
+        text+=(f"\n{user} · SELL incomplete · {escape(event['timestamp'])}\n📊 <b>Trade Details</b>\nAction SELL | CNC · Quantity {event['filled']+event['remaining']}\nFilled {event['filled']}/{event['filled']+event['remaining']} · Remaining {event['remaining']}\nOrder Ref: {escape(str(event['order_ref']))}\nOrder Status {escape(_display_order_state(event['status']))} · Cancellation {escape(_display_cancel_state(event['cancel_state']))}\n⚠️ <b>Status: Cutoff Snapshot — Manual Verification Required</b>\nCutoff snapshot: later fills may change this status. Check current broker status before any manual action. Do not overlap while cancellation is unconfirmed.")
         if 'latest_status' in event:
-            text+=f"\nLatest confirmed: filled {event['latest_filled']} · {escape(event['latest_status'])} · cancellation {escape(event['latest_cancel_state'])}"
+            text+=f"\nLatest confirmed: filled {event['latest_filled']} · {escape(_display_order_state(event['latest_status']))} · cancellation {escape(_display_cancel_state(event['latest_cancel_state']))}"
         key=('dry:' if dry_run else '')+'sell:'+sha256(str(event['order_ref']).encode()).hexdigest()
         if not self.deliver(key,text,now,resolve=resolve,send=send,refresh_failed=True,html=True):raise DeliveryUnknown('Private alert not confirmed')
         return True  # confirmed delivery; caller records alert_sent
@@ -852,13 +881,13 @@ class Operations:
         if plan['user']!=self.user or plan['trade_date']!=stamp(now)[:10]:raise ValueError('Foreign or stale report')
         lines=[self._header(f"📊 <b>TRINITY EXECUTOR — 15:30 Closing Report ({escape(self.user.capitalize())})</b>",dry_run),escape(stamp(now))]
         for r in plan.get('orders',[]):
-            lines.append(f"{escape(r['side'])} {escape(r['symbol'])} · filled {r['filled']}/{r['quantity']} · {escape(r['state'])} · cancel {escape(r['cancel_state'])}")
+            lines.append(f"{escape(r['side'])} {escape(r['symbol'])} · filled {r['filled']}/{r['quantity']} · {escape(_display_order_state(r['state']))} · Cancellation: {escape(_display_cancel_state(r['cancel_state']))}")
         if not plan.get('orders'):lines.append('No recorded orders')
-        a=plan.get('accounting');lines.append(f"🧾 Ledger Sync · Accounting pending: {a['pending_count']}" if a else '🧾 Ledger Sync: Not observed')
-        lines.append('💰 Provisional Charges: '+(escape(', '.join(a.get('provisional_fee_symbols',[]))) if a else 'Not observed'))
+        a=plan.get('accounting');lines.append(f"🧾 Pending Reconciliation: {a['pending_count']}" if a else '🧾 Pending Reconciliation: Not observed')
+        lines.append('💰 Estimated Charges: '+(escape(', '.join(a.get('provisional_fee_symbols',[]))) if a else 'Not observed'))
         obs=self.view(now).get('observation') or {}
         lines.append('💵 Eligible Strategy Cash: '+self._money((obs.get('funds') or {}).get('eligible_strategy_cash_paise')))
-        lines.append('Active Holdings: '+(escape(', '.join(f"{h['symbol']} × {h['quantity']}" for h in obs['holdings'])) if obs.get('holdings') is not None else 'Not observed'))
+        lines.append('Strategy Holdings: '+(escape(', '.join(f"{h['symbol']} × {h['quantity']}" for h in obs['holdings'])) if obs.get('holdings') is not None else 'Not observed'))
         return self.deliver(('dry:' if dry_run else '')+'close:'+plan['trade_date'],'\n'.join(lines),now,resolve=resolve,send=send,html=True,card=lambda:_with_card_account(_closing_card(plan,now,dry_run,obs),self.store))
 
     def health_message(self,now,*,evidence,sessions,master_ok,resolve=None,send=None,dry_run=False):
@@ -883,7 +912,7 @@ class Operations:
         summary=dict(authentication=authentication,token_renewed=evidence.get('token_issued') is True,identity=matched,observed_egress=evidence.get('observed_egress'),route_mode=evidence.get('route_mode'),expiry_time=expiry,expiry_through_next_session=through,master_ok=bool(master_ok),broker_ip_registration_verified=portal,readiness=readiness,recovery_id=recovery_id,recovery_pending=bool(recovery_id))
         self._record('health','health',summary,'RECORDED',now)
         title='🟢 <b>TRINITY EXECUTOR — DHAN TOKEN RECOVERY VERIFIED</b>' if recovered else '🕔 <b>TRINITY EXECUTOR — 05:00 PM DHAN HEALTH CHECK</b>'
-        lines=[self._header(title,dry_run),f"🤖 Account: <b>{escape(self.user.capitalize())}</b> | 🕒 {at.strftime('%d %b %Y, %H:%M:%S')} IST",'🔑 Dhan authentication: '+('Verified' if authentication else 'Review required'), '🔄 Token renewal: '+('AUTO-RECOVERED' if recovered else 'Verified' if summary['token_renewed'] else 'Not verified'), '💳 Dhan account identity: '+self._mask(evidence.get('client_id'))+' · '+('Verified' if matched else 'Not verified'), '🌐 Static egress IP: '+escape(str(summary['observed_egress'] or 'Not observed')), '⏳ Token expiration: '+escape(str(expiry or 'Unknown'))+' · Through next session 15:35 IST: '+('Verified' if through else 'Not verified'), '💰 Broker funds: '+(('Available trading balance ₹'+escape(str((evidence.get('funds') or {}).get('available_trading_balance','not observed')))+' (not eligible CNC cash)') if matched else 'Unknown'), '📚 Scrip master: '+('Updated' if master_ok else 'Not verified'), '⚙️ Trading mode: '+escape(self.store.settings()['mode'])+' · '+escape(self.store.product_mode()), 'Portal IP whitelist: '+portal_note, '🚦 Next trading session readiness: '+('READY' if recovered else readiness), '📊 <b>Overall result: '+('RECOVERED — NO ACTION REQUIRED' if recovered else 'VERIFIED CHECKS' if ready else 'REVIEW REQUIRED')+'</b>']
+        lines=[self._header(title,dry_run),f"🤖 Account: <b>{escape(self.user.capitalize())}</b> | 🕒 {at.strftime('%d %b %Y, %H:%M:%S')} IST",'🔑 Dhan authentication: '+('Verified' if authentication else 'Review required'), '🔄 Token renewal: '+('AUTO-RECOVERED' if recovered else 'Verified' if summary['token_renewed'] else 'Not verified'), '💳 Dhan account identity: '+self._mask(evidence.get('client_id'))+' · '+('Verified' if matched else 'Not verified'), '🌐 Observed Public IP: '+escape(str(summary['observed_egress'] or 'Not observed')), '⏳ Token Valid Until: '+escape(str(expiry or 'Unknown'))+' · Through next session 15:35 IST: '+('Verified' if through else 'Not verified'), '💰 Broker funds: '+(('Available trading balance ₹'+escape(str((evidence.get('funds') or {}).get('available_trading_balance','not observed')))+' (not a verified CNC cash figure)') if matched else 'Unknown'), '📚 Instrument Master: '+('Updated' if master_ok else 'Not verified'), '⚙️ Trading mode: '+escape(self.store.settings()['mode'])+' · '+escape(self.store.product_mode()), 'Dhan IP Registration: '+portal_note, '🚦 Next trading session readiness: '+('READY' if recovered else readiness), '📊 <b>Overall result: '+('RECOVERED — NO ACTION REQUIRED' if recovered else 'VERIFIED CHECKS' if ready else 'REVIEW REQUIRED')+'</b>']
         if send is not None:
             key=('dry:' if dry_run else '')+('health:recovery:'+recovery_id if recovered else 'health:'+day)
             delivered=self.deliver(key,'\n'.join(lines),now,resolve=resolve,send=send,html=True,
@@ -901,7 +930,7 @@ class Operations:
     def ownership_notice(self,owned,actual,now):
         mismatch=[s for s in sorted(set(owned)|set(actual)) if owned.get(s,0)!=actual.get(s,0)]
         if not mismatch:return
-        text=f'⚠️ <b>Status: Reconciliation Required ({escape(self.user.capitalize())})</b>\n'+'\n'.join(f'{escape(s)} · Executor Owned {owned.get(s,0)} vs Actual Ledger {actual.get(s,0)}' for s in mismatch)+'\nBUY paused / Independently verified SELLs active · '+escape(stamp(now))
+        text=f'⚠️ <b>Status: Reconciliation Required ({escape(self.user.capitalize())})</b>\n'+'\n'.join(f'{escape(s)} · Strategy Quantity {owned.get(s,0)} vs Recorded Portfolio {actual.get(s,0)}' for s in mismatch)+'\nNew buys paused; independently verified sells remain eligible · '+escape(stamp(now))
         self._record('notice:'+sha256(json.dumps([owned,actual],sort_keys=True).encode()).hexdigest(),'notice',{'text':text},'RECORDED',now)
 
     def flush_notices(self,now,*,resolve,send,dry_run=False):
