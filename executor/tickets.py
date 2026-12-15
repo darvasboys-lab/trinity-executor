@@ -45,6 +45,8 @@ def aware(value):
 
 
 TRINITY_PRICE_SOURCES = ('Trinity:Yahoo Finance','Trinity:Google Finance')
+# Match the existing Trinity open-session reference acceptance window.
+TRINITY_REFERENCE_MAX_AGE_SECONDS = 180
 
 
 def verified_price(instrument, quote, now, max_age_seconds):
@@ -54,7 +56,7 @@ def verified_price(instrument, quote, now, max_age_seconds):
                 or not aware(quote.reference_at) or not aware(quote.received_at) or not aware(now)):
             raise ValueError('Invalid Trinity reference evidence')
         at=now.astimezone(IST);ref=quote.reference_at.astimezone(IST);received=quote.received_at.astimezone(IST)
-        cap=min(5,max_age_seconds)
+        cap=min(TRINITY_REFERENCE_MAX_AGE_SECONDS,max_age_seconds)
         if (ref.date()!=at.date() or not time(9,15)<=ref.time()<time(15,30)
                 or not time(9,15)<=at.time()<time(15,30)
                 or ref>received or received>at
@@ -558,7 +560,7 @@ def fetch_trinity_indicative_quotes(symbols, *, clock, transport=None):
                         age=(now-quoted).total_seconds()
                         if received>now or quoted>received+timedelta(seconds=5):continue
                         if body['marketOpen']:
-                            if quoted.astimezone(IST).date()!=now.astimezone(IST).date() or not -5<=age<=180:continue
+                            if quoted.astimezone(IST).date()!=now.astimezone(IST).date() or not -5<=age<=TRINITY_REFERENCE_MAX_AGE_SECONDS:continue
                         elif not -5<=age<=7*86400:continue
                         out[s]={'price':format(price,'f'),'source':q['source'],'quoteAt':quoted.isoformat(),'receivedAt':received.isoformat(),'indicative':True,'market_open':body['marketOpen']}
                     except (KeyError,TypeError,ValueError,InvalidOperation):
@@ -572,8 +574,9 @@ def collect_trinity_inputs(plan, *, master, eligible, fee_reserve, clock, quote_
     """CNC price references from the fixed existing loopback service only.
 
     The provider's bar/reference time is deliberately not a Dhan/exchange
-    last-trade timestamp. Both provider and original receipt times must be
-    within five seconds. Re-reading a cache never refreshes either timestamp.
+    last-trade timestamp. Accept the existing Trinity same-session reference
+    window (180 seconds), including normal cached minute-bar prices.
+    Re-reading a cache never refreshes either timestamp.
     Yahoo float representation noise is normalized to paise, not arbitrary
     off-paise prices. No inference of circuit limits from a reference.
     """
@@ -599,12 +602,12 @@ def collect_trinity_inputs(plan, *, master, eligible, fee_reserve, clock, quote_
             quote=Quote(inst.security_id,'NSE_EQ',source,format(price,'f'),None,
                         datetime.fromisoformat(q['receivedAt']),
                         reference_at=datetime.fromisoformat(q['quoteAt']))
-            verified_price(inst,quote,now,5)
+            verified_price(inst,quote,now,TRINITY_REFERENCE_MAX_AGE_SECONDS)
             quotes[symbol]=quote
         except (KeyError,TypeError,ValueError,InvalidOperation):
             continue
     return dict(**eligible,instruments=instruments,quotes=quotes,indicative_quotes=indicative,
-                fee_reserve=fee_reserve,observed_at=now,max_quote_age_seconds=5)
+                fee_reserve=fee_reserve,observed_at=now,max_quote_age_seconds=TRINITY_REFERENCE_MAX_AGE_SECONDS)
 
 
 def prepare_trinity_current(journal, active_app, accounts, *, master, eligibility,

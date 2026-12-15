@@ -8,7 +8,8 @@ import fcntl
 from hashlib import sha256
 import json
 
-from .tickets import TicketJournal, TicketConflict, paise, ticket_version, prepare_tickets
+from .tickets import (TicketJournal, TicketConflict, paise, ticket_version, prepare_tickets,
+                      TRINITY_PRICE_SOURCES, TRINITY_REFERENCE_MAX_AGE_SECONDS)
 from .instruments import validate_tick_price
 
 OPEN = ('CLAIMED', 'UNKNOWN', 'ACK', 'PARTIAL', 'CANCEL_PENDING')
@@ -483,13 +484,17 @@ class OfflineExecutor:
         fresh=next((t for t in result['tickets'] if (t['symbol'],t['side'])==(saved['symbol'],saved['side'])),None)
         if fresh is None:raise TicketConflict('Current ticket no longer eligible')
         used={fresh['symbol']}|({h['symbol'] for h in plan['holdings']} if fresh['side']=='BUY' else set())
-        deadline=min([observed+timedelta(seconds=min(5,inputs['max_quote_age_seconds']))]+[inputs['quotes'][symbol].received_at+timedelta(seconds=min(5,inputs['max_quote_age_seconds'])) for symbol in used])
-        # Trinity reference time is not an exchange last-trade time. Its
-        # original age must remain bounded through the final claim/send.
+        # Bound the time between fresh account/plan collection and submission
+        # independently of provider reference age. Do not reintroduce the
+        # broker-tick age gate for cached Trinity prices at the send boundary.
+        deadline=observed+timedelta(seconds=min(5,inputs['max_quote_age_seconds']))
         for symbol in used:
             q=inputs['quotes'][symbol]
+            cap=min(TRINITY_REFERENCE_MAX_AGE_SECONDS if q.source in TRINITY_PRICE_SOURCES else 5,
+                    inputs['max_quote_age_seconds'])
+            deadline=min(deadline,q.received_at+timedelta(seconds=cap))
             if q.reference_at is not None:
-                deadline=min(deadline,q.reference_at+timedelta(seconds=min(5,inputs['max_quote_age_seconds'])))
+                deadline=min(deadline,q.reference_at+timedelta(seconds=cap))
         if j._clock(self.clock())>deadline:raise TicketConflict('Execution quote fetch expired')
         if saved['mode']=='Manual Approval' and saved['side']=='BUY' and abs(Decimal(fresh['limit_price'])/Decimal(saved['limit_price'])-1)>Decimal('0.02'):
             # Replace the preview, not the claimed business intent; old approval is invalid.

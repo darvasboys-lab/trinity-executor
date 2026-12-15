@@ -7,7 +7,7 @@ import pytest
 from executor.execution import (LIVE_CNC_RELEASE,LIVE_MTF_RELEASE,cnc_authorization,
     DhanLiveOrderAdapter,ExecutionJournal,payload,route_fingerprint)
 from executor.tickets import (collect_trinity_inputs,fetch_trinity_indicative_quotes,
-    prepare_tickets,verified_price)
+    prepare_tickets,verified_price,TRINITY_REFERENCE_MAX_AGE_SECONDS)
 from executor.jobs import authorized_cnc_job
 from test_prestaging_live_contract import authorized,order,trade,MASTER
 from test_execution import SEND
@@ -54,14 +54,15 @@ def test_release_hash_and_hard_lock(authorized,sha,valid):
     assert calls==[]
 
 
-@pytest.mark.parametrize('age,receipt,opened,valid',[(2,1,True,True),(5,1,True,True),(6,1,True,False),
-    (7,6,True,False),(-1,0,True,False),(2,-1,True,False),(2,1,False,False),(1,2,True,False)])
+@pytest.mark.parametrize('age,receipt,opened,valid',[(2,1,True,True),(5,1,True,True),(6,1,True,True),
+    (7,6,True,True),(58,16,True,True),(120,60,True,True),(180,60,True,True),
+    (181,60,True,False),(-1,0,True,False),(2,-1,True,False),(2,1,False,False),(1,2,True,False)])
 def test_reference_freshness(age,receipt,opened,valid):
     p=inputs()['plan'];x=collect(p,NOW,age=age,received_age=receipt,opened=opened)
     assert bool(x['quotes']) is valid
     if valid:
         q=x['quotes']['A'];assert q.trade_at is None and q.reference_at is not None
-        assert verified_price(x['instruments']['A'],q,NOW,5)==Decimal('1000')
+        assert verified_price(x['instruments']['A'],q,NOW,TRINITY_REFERENCE_MAX_AGE_SECONDS)==Decimal('1000')
     else:assert x['quotes']=={}
 
 
@@ -74,7 +75,8 @@ def test_zero_capital_no_buy():
 
 
 @pytest.mark.parametrize('side',['BUY','SELL'])
-def test_trinity_cnc_fixture_lifecycle(authorized,side):
+@pytest.mark.parametrize('age,receipt',[(2,1),(58,16),(120,60)])
+def test_trinity_cnc_fixture_lifecycle(authorized,side,age,receipt):
     approve_sha(authorized)
     journal=ExecutionJournal(authorized)
     p=inputs()['plan']
@@ -83,7 +85,7 @@ def test_trinity_cnc_fixture_lifecycle(authorized,side):
         p['buy_candidates']=[]
     else:
         p['buy_candidates']=p['buy_candidates'][:1]
-    view=journal.prepare(p,now=NOW,settings_generation=journal.context()['settings_generation'],**collect(p,NOW))
+    view=journal.prepare(p,now=NOW,settings_generation=journal.context()['settings_generation'],**collect(p,NOW,age=age,received_age=receipt))
     ticket=view['tickets'][0];assert ticket['side']==side
     assert ticket['quote_source']=='Trinity:Yahoo Finance'
     assert ticket['quote_time_kind']=='provider_reference_not_exchange_trade'
@@ -105,7 +107,7 @@ def test_trinity_cnc_fixture_lifecycle(authorized,side):
         if req.url.path=='/v2/trades/ACK12':return httpx.Response(200,json=fills)
         pytest.fail('Unexpected HTTP request '+req.url.path)
     def adapter():return DhanLiveOrderAdapter(authorized,httpx.MockTransport(handler),fixture_release=RELEASE)
-    kw=dict(clock=lambda:SEND,sessions={'2026-12-15'},load_current=lambda u,d:p,collect_inputs=lambda u,p:collect(p,SEND))
+    kw=dict(clock=lambda:SEND,sessions={'2026-12-15'},load_current=lambda u,d:p,collect_inputs=lambda u,p:collect(p,SEND,age=age,received_age=receipt))
     authorized_cnc_job(journal,adapter(),'execute',**kw)
     assert journal.orders()[0]['state']=='ACK'
     book.update(orderStatus='TRADED',filledQty=ticket['quantity'],remainingQuantity=0)
