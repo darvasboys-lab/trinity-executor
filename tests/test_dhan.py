@@ -1,0 +1,99 @@
+import csv
+import io
+import json
+from decimal import Decimal
+import httpx
+import pytest
+from executor.dhan import DhanReader,DhanError,totp,obtain_token,refresh_token,test_connection as check_connection
+from executor.instruments import parse_master,resolve,refresh_master
+from executor.paths import initialize
+from executor.account_store import AccountStore
+
+CONFIG={'client_id':'101','access_token':'fake-token'}
+
+
+def test_reads_only():
+    seen=[]
+    def broker(req):
+        seen.append((req.method,req.url.path))
+        assert req.headers['access-token']=='fake-token'
+        assert req.headers['client-id']=='101'
+        if req.url.path.endswith('/fundlimit'):
+            return httpx.Response(200,json={'dhanClientId':'101','availabelBalance':1200.25,'collateralAmount':500})
+        if req.url.path.endswith('/holdings'):
+            return httpx.Response(200,json=[{'securityId':'10','totalQty':2}])
+        if req.url.path.endswith('/positions'):
+            return httpx.Response(200,json=[])
+        assert json.loads(req.content)=={'NSE_EQ':[10]}
+        return httpx.Response(200,json={'status':'success','data':{'NSE_EQ':{'10':{'last_price':100.05}}}})
+    reader=DhanReader(CONFIG,httpx.MockTransport(broker))
+    assert reader.funds()['available_trading_balance']=='1200.25'
+    assert reader.holdings()[0]['totalQty']==2
+    assert reader.positions()==[]
+    assert reader.ltp([10,10])['prices']=={'10':'100.05'}
+    assert seen==[('GET','/v2/fundlimit'),('GET','/v2/holdings'),('GET','/v2/positions'),('POST','/v2/marketfeed/ltp')]
+    assert not hasattr(reader,'place_order')
+
+
+@pytest.mark.parametrize('status,code',[(401,'authentication_or_permission_failed'),(429,'rate_limited'),(500,'broker_unavailable')])
+def test_errors_no_secret_echo(status,code):
+    reader=DhanReader(CONFIG,httpx.MockTransport(lambda r:httpx.Response(status,json={'errorMessage':'fake-token'})))
+    with pytest.raises(DhanError,match=code) as exc:
+        reader.funds()
+    assert 'fake-token' not in str(exc.value)
+
+
+def test_wrong_identity_blocks_holdings():
+    reader=DhanReader(CONFIG,httpx.MockTransport(lambda r:httpx.Response(200,json={'dhanClientId':'other','availabelBalance':1})))
+    with pytest.raises(DhanError,match='account_identity_mismatch'):
+        reader.holdings()
+
+
+def test_totp_and_token_generation():
+    secret='GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
+    assert totp(secret,59)=='287082'
+    def broker(req):
+        assert req.method=='POST' and req.url.host=='auth.dhan.co'
+        assert req.url.params['totp']=='287082'
+        return httpx.Response(200,json={'dhanClientId':'101','accessToken':'new-token','expiryTime':'example'})
+    out=obtain_token(dict(CONFIG,pin='1234',totp_secret=secret),httpx.MockTransport(broker),now=59)
+    assert out['access_token']=='new-token' and out['pin']=='1234'
+
+
+def test_renew_and_separate_storage(tmp_path):
+    root=tmp_path/'executor'
+    initialize(root,('udit','aman'))
+    u,a=AccountStore(root,'udit'),AccountStore(root,'aman')
+    u.save_credentials(json.dumps(CONFIG).encode())
+    a.save_credentials(b'{"client_id":"202","access_token":"other"}')
+    def broker(req):
+        if req.url.path.endswith('/RenewToken'):
+            assert req.headers['dhanClientId']=='101'
+            return httpx.Response(200,json={'accessToken':'new-token','dhanClientId':'101'})
+        assert req.headers['access-token']=='new-token'
+        return httpx.Response(200,json={'dhanClientId':'101','availabelBalance':1})
+    assert refresh_token(u,httpx.MockTransport(broker))['connected']
+    assert json.loads(u.load_credentials())['access_token']=='new-token'
+    assert json.loads(a.load_credentials())['access_token']=='other'
+
+
+HEADER='SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_SMST_SECURITY_ID,SEM_INSTRUMENT_NAME,SEM_TRADING_SYMBOL,SEM_TICK_SIZE,SEM_SERIES,SEM_LOT_UNITS\n'
+ROW='NSE,E,10,EQUITY,ABC,0.05,EQ,1\n'
+
+def test_exact_instrument_resolution():
+    master=parse_master(HEADER+ROW+'BSE,E,11,EQUITY,ABC,0.05,EQ,1\nNSE,D,12,FUTSTK,ABC,0.05,EQ,1\n')
+    assert resolve(master,'abc').security_id==10
+    assert resolve(master,'ABC').tick_size==Decimal('0.05')
+    with pytest.raises(ValueError):
+        resolve(master,'AB')
+    ambiguous=parse_master(HEADER+ROW+'NSE,E,11,EQUITY,ABC,0.01,EQ,1\n')
+    with pytest.raises(ValueError):
+        resolve(ambiguous,'ABC')
+
+
+def test_invalid_download_preserves_master(tmp_path):
+    path=tmp_path/'scrip_master.csv'
+    path.write_text('prior')
+    with pytest.raises(ValueError):
+        refresh_master(path,httpx.MockTransport(lambda r:httpx.Response(200,text='not a csv')))
+    assert path.read_text()=='prior'

@@ -1,5 +1,6 @@
 """Private account settings and encrypted credentials."""
 import os
+import fcntl
 import re
 import sqlite3
 import stat
@@ -83,6 +84,18 @@ class AccountStore:
                 yield conn
         finally:
             conn.close()
+
+    @contextmanager
+    def credential_lock(self):
+        # One short per-account lock for setup and token refresh only.
+        path = self.db.parent / 'credentials.lock'
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            _check_file(path)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
     def settings(self):
         with self._connection() as conn:

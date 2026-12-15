@@ -1,4 +1,4 @@
-"""Phase 02: authenticated settings only. No broker calls or order routes."""
+"""Phase 03: authenticated settings and Dhan connection test; no trading routes."""
 import json
 import os
 import sqlite3
@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from . import __version__
 from .account_store import AccountStore
 from .auth import SessionAuth
+from .dhan import DhanError, test_connection
 
 PREFIX = '/api/trinity-executor'
 
@@ -80,7 +81,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None):
 
     @app.get('/healthz')
     def health():
-        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '02'}
+        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '03'}
 
     @app.get(PREFIX + '/status')
     def get_status(request: Request):
@@ -91,8 +92,9 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None):
     def setup(request: Request, body: Setup):
         user, store = account(request, True)
         try:
-            store.configure(mode=body.mode, capital_paise=body.capital_paise,
-                            credentials=json.dumps(body.credentials.payload()).encode() if body.credentials else None)
+            with store.credential_lock():
+                store.configure(mode=body.mode, capital_paise=body.capital_paise,
+                                credentials=json.dumps(body.credentials.payload()).encode() if body.credentials else None)
         except (OSError, ValueError, sqlite3.Error):
             raise HTTPException(503, 'Unable to save private settings') from None
         return status(user, store)
@@ -102,6 +104,16 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None):
         user, store = account(request, True)
         store.set_pause(body.paused)
         return status(user, store)
+
+    @app.post(PREFIX + '/test-dhan')
+    def test_dhan(request: Request):
+        user, store = account(request, True)
+        try:
+            return {'user': user, **test_connection(store)}
+        except DhanError as exc:
+            return JSONResponse({'user': user, 'connected': False, 'reason': exc.code}, status_code=503)
+        except Exception:
+            return JSONResponse({'user': user, 'connected': False, 'reason': 'private_settings_unavailable'}, status_code=503)
 
     return app
 

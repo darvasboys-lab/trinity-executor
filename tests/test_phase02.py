@@ -82,7 +82,7 @@ def test_pause_resumes_previous_mode(env):
 def test_no_session_no_trades(env):
     _,client=env
     assert client.get(PREFIX+'/status',headers={'Sec-Fetch-Site':'same-origin'}).status_code==401
-    for path in ('/approve','/test-dhan','/plan'):
+    for path in ('/approve','/plan'):
         assert client.post(PREFIX+path,headers=headers(),json={}).status_code==404
 
 
@@ -94,3 +94,9 @@ def test_key_loss_not_replaced(env):
     with pytest.raises(FileNotFoundError):
         AccountStore(root,'udit')
     assert not one.key.exists()
+
+def test_dhan_connection_requires_session_and_credentials(env):
+    _,client=env
+    assert client.post(PREFIX+'/test-dhan',headers=headers(**{'X-Trinity-CSRF':'bad'})).status_code==403
+    result=client.post(PREFIX+'/test-dhan',headers=headers())
+    assert result.status_code==503 and result.json()['reason']=='credentials_missing'

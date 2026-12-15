@@ -20,3 +20,5 @@ backups/
 private/
 credentials*
 !executor/credentials.py
+
+*.lock
