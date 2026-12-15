@@ -330,10 +330,17 @@ class Operations:
             lines.append('💎 <b>Three Gems — BUY recommendations</b> · signal '+escape(str(plan.get('signal_date') or 'Not observed')))
             for r in recommendations:
                 cmp='₹'+escape(str(r['reference_cmp'])) if r.get('reference_cmp') is not None else 'Not observed'
-                lines.append(f"<b>{escape(r['symbol'])}</b> · {escape(r['sector'])} · CMP {cmp} · Intended {self._money(r.get('intended_allocation_paise'))} · Qty {r['quantity']}")
+                budget=r.get('effective_allocation_paise',r.get('intended_allocation_paise'))
+                lines.append(f"<b>{escape(r['symbol'])}</b> · {escape(r['sector'])} · CMP {cmp} · Budget {self._money(budget)} · Qty {r['quantity']}")
                 if r.get('reason'):lines.append('↳ '+escape(r['reason']))
         if 'allocated_capital_paise' in plan:
             lines.append('Configured allocation: '+self._money(plan['allocated_capital_paise']))
+        if 'broker_cash_cap_paise' in plan:
+            lines.append('Verified Dhan CNC cash: '+self._money(plan['broker_cash_cap_paise']))
+        if 'strategy_ledger_cash_paise' in plan:
+            lines.append('Recorded strategy cash: '+self._money(plan['strategy_ledger_cash_paise']))
+        if plan.get('proposed_allocation_paise'):
+            lines.append('Verified cash for allocation: '+self._money(plan['proposed_allocation_paise'])+' (preview; not yet recorded)')
         for t in plan['tickets']:
             line=f"{escape(t['side'])} {escape(t['symbol'])} × {escape(str(t['quantity']))} · <b>{escape(t.get('product','CNC'))}</b> · {self._order_type(t)} · {escape(t['state'])}"
             if t['side']=='BUY' and t.get('limit_price'):
@@ -347,7 +354,7 @@ class Operations:
         else:lines.append('⏸ <b>Status: Paused</b>')
         lines.append(f"⚙️ Mode: {mode} · 🕒 Preview Generated: {at.strftime('%H:%M:%S')} IST")
         lines.append('Verification only — no approval or order.' if dry_run else 'Review current version in Royal Gold. No order submitted by this message.')
-        batch=sha256(json.dumps({'mode':plan['mode'],'recommendations':recommendations,'allocation':plan.get('allocated_capital_paise'),'eligible_cash':plan.get('eligible_buy_cash_paise'),'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','reference_cmp','order_type','state')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
+        batch=sha256(json.dumps({'mode':plan['mode'],'recommendations':recommendations,'allocation':plan.get('allocated_capital_paise'),'eligible_cash':plan.get('eligible_buy_cash_paise'),'broker_cash':plan.get('broker_cash_cap_paise'),'ledger_cash':plan.get('strategy_ledger_cash_paise'),'proposed_allocation':plan.get('proposed_allocation_paise'),'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','reference_cmp','order_type','state')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
         return self.deliver(('dry:' if dry_run else '')+'ticket:'+plan['trade_date']+':'+batch,'\n'.join(lines),now,resolve=resolve,send=send,html=True)
 
     def reapproval_message(self,old,new,now,*,resolve,send,dry_run=False):
@@ -777,6 +784,8 @@ def live_eligibility(portfolio, plan, reader, master, *, clock):
     # ledger cash, never nominal buying power. Unknown books/identity fail.
     eligible=portfolio.eligibility(broker_cash=cap if books_ok else None,strategy_cash=snap['cash'],broker_delivery=delivery,
         personal_quantity=personal,external_reserved=reserved,open_buys=buys,open_sells=sells)
+    eligible['external_reserved_paise']=reserved
+    eligible['proposed_allocation_paise']=portfolio.proposed_cash_allocation(snap,eligible,known)
     if portfolio.ledger.snapshot()['revision']!=snap['revision']:raise ValueError('Ledger changed')
     # The read-only inputs precede the fresh quote fetch; bound observation
     # age without inventing an exchange timestamp. Quiet-stock quote receipt
@@ -982,9 +991,22 @@ def production_cli(args):
         return eligible
     def prepare(store):
         p=portfolio(store);data=evidence(store,required=False);master=reviewed_master()
-        return prepare_trinity_current(p,args.active_app,args.accounts,master=master,
-            eligibility=lambda user,plan,reader:eligibility_for(p,master,plan,reader,data),
-            fee_reserve=cnc_fee_estimate,clock=clock)
+        from .execution import cnc_authorization
+        def prepare_once(recorded_only=False):
+            def eligible(user,plan,reader):
+                inputs=eligibility_for(p,master,plan,reader,data)
+                if recorded_only:inputs.pop('proposed_allocation_paise',None)
+                return inputs
+            return prepare_trinity_current(p,args.active_app,args.accounts,master=master,
+                eligibility=eligible,fee_reserve=cnc_fee_estimate,clock=clock)
+        view=prepare_once()
+        # Locked production remains read-only. A future reviewed Manual CNC
+        # release may record actual verified allocated funds before order
+        # approval, then regenerate all ticket terms at the new ledger revision.
+        if args.evidence_dir is None and view.get('proposed_allocation_paise') and cnc_authorization(store)['enabled']:
+            p.record_prepared_cash_allocation(clock())
+            return prepare_once(recorded_only=True)
+        return view
     def live_runner(store,job):
         from .execution import DhanLiveOrderAdapter,ExecutionJournal,cnc_authorization,cleanup_authorized
         from .trinity_source import load_plan

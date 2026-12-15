@@ -271,3 +271,48 @@ def test_authorized_runner_buy_timeout_reconcile_restart(authorized):
     book.update(orderStatus='TRADED',filledQty=t['quantity'],remainingQuantity=0);rows.append(trade(book,t['quantity']))
     authorized_cnc_job(reopened,adapter(),'execute',clock=lambda:clock[0],sessions={'2026-12-15'},load_current=current,collect_inputs=collect)
     assert reopened.orders()[0]['state']=='FILLED' and sum(m=='POST' for m,_ in calls)==1
+
+
+def test_verified_dhan_budget_and_actual_allocation_are_separate(ledgers,monkeypatch,tmp_path):
+    from executor.portfolio import PortfolioJournal, AccountingPending
+    from executor import execution as exec_module
+    from executor.tickets import collect_trinity_inputs
+    from test_tickets import inputs
+    root,_,module,_=ledgers
+    base=tmp_path/'unfunded-accounts';base.mkdir(mode=0o700)
+    j=PortfolioJournal(AccountStore(root,'udit'),module.UserLedger('udit',base=base))
+    j.store.set_capital(2000000)
+    before=j.ledger.snapshot()
+    plan=inputs()['plan'];plan.update(ledger_revision=before['revision'],funded=False,cash_paise=0,
+        holdings=[],vacancies=3,buy_candidates=[dict(symbol=s,sector=k) for s,k in [('A','Auto'),('B','IT'),('C','Textile')]])
+    funds=dict(dhanClientId='101',availabelBalance='979.46',withdrawableBalance='979.46',
+               collateralAmount='0',receiveableAmount='0',blockedPayoutAmount='0')
+    assert live_eligibility(j,plan,reader_for(funds=funds),MASTER,clock=lambda:NOW)['proposed_allocation_paise']==0
+    import_rows(j,[],empty=True)
+    eligible=live_eligibility(j,plan,reader_for(funds=funds),MASTER,clock=lambda:NOW)
+    assert eligible['eligible_strategy_cash_paise']==0 and eligible['proposed_allocation_paise']==97946
+    assert j.ledger.snapshot()==before
+    def quotes(symbols,clock):
+        return {s:dict(price='100',source='Yahoo Finance',quoteAt=(NOW-timedelta(seconds=2)).isoformat(),
+                       receivedAt=(NOW-timedelta(seconds=1)).isoformat(),market_open=True) for s in symbols}
+    x=collect_trinity_inputs(plan,master=MASTER,eligible=eligible,fee_reserve=cnc_fee_estimate,
+                             clock=lambda:NOW,quote_fetch=quotes)
+    view=j.prepare(plan,now=NOW,settings_generation=j.context()['settings_generation'],**x)
+    assert view['eligible_buy_cash_paise']==97946 and len(view['tickets'])==3
+    assert j.ledger.snapshot()==before
+    with pytest.raises(AccountingPending):j.record_prepared_cash_allocation(NOW)
+    assert j.ledger.snapshot()==before
+    monkeypatch.setattr(exec_module,'cnc_authorization',lambda *a,**k:{'enabled':True})
+    assert j.record_prepared_cash_allocation(NOW)
+    after=j.ledger.snapshot()
+    assert after['cash']==after['netCapital']==97946 and after['funded'] and after['inception'] is None
+    assert after['transactions'][0]['type']=='capital' and after['revision']==before['revision']+1
+    with pytest.raises(AccountingPending):j.record_prepared_cash_allocation(NOW)
+    assert j.ledger.snapshot()==after
+    # Later genuine Dhan cash can complete the configured allocation, but
+    # existing ledger cash and contributed capital must not be counted twice.
+    plan.update(ledger_revision=after['revision'],funded=True,cash_paise=after['cash'])
+    funds.update(availabelBalance='20000',withdrawableBalance='20000')
+    eligible=live_eligibility(j,plan,reader_for(funds=funds),MASTER,clock=lambda:NOW)
+    assert eligible['proposed_allocation_paise']==2000000-97946
+    assert j.ledger.snapshot()==after

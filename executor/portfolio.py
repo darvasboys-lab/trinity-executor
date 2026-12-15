@@ -541,6 +541,58 @@ class PortfolioJournal(ExecutionJournal):
         return dict(position_closed=True,open_quantity=0,filled=filled,trade_value_paise=proceeds,
                     entry_price=format(Decimal(removed)/Decimal(filled)/100,'.2f'),gross_realized_paise=proceeds-removed)
 
+    def proposed_cash_allocation(self, snapshot, eligible, orders):
+        """Verified broker cash which the configured budget may earmark.
+
+        The preference authorizes a total contributed-capital ceiling. Do not
+        replenish investment losses or count an existing ledger balance again.
+        A preview does not write the actual ledger or move money at Dhan.
+        """
+        from .execution import OPEN
+        config=self.store.settings()['capital_paise']
+        cash=snapshot['cash'];capital=snapshot['netCapital']
+        broker=eligible['eligible_broker_cash_paise']
+        if (self.store.product_mode()!='CNC' or self.store.settings()['mode']=='Paused'
+                or type(config) is not int or type(broker) is not int
+                or eligible['eligible_strategy_cash_paise']!=cash
+                or type(capital) is not int or capital<0
+                or any(r['state'] in OPEN for r in orders)):
+            return 0
+        return max(0,min(config-capital,config-cash,
+                         broker-eligible['reserved_buy_paise']-cash))
+
+    def record_prepared_cash_allocation(self, now):
+        """Record real cash earmarked from a fresh, authorized preparation.
+
+        This is an actual strategy capital contribution, not a Dhan transfer.
+        Never called by a locked preview. Optimistic ledger revision prevents
+        replay/double accounting; all BUY sizing is recollected after the write.
+        """
+        from .execution import cnc_authorization, OPEN
+        from .tickets import TRINITY_REFERENCE_MAX_AGE_SECONDS
+        now=self._clock(now)
+        with self.store.setup_lock(), self.store.credential_lock():
+            if not cnc_authorization(self.store)['enabled']:
+                raise AccountingPending('Live cash allocation not authorized')
+            view=self.view(now);increment=view.get('proposed_allocation_paise',0)
+            if not increment or not view['actionable'] or not any(t['side']=='BUY' and t['state'] in ('PREVIEW','APPROVED') for t in view['tickets']):
+                return False
+            observed=datetime.fromisoformat(view['observed_at'])
+            if not 0<=(now-observed).total_seconds()<=TRINITY_REFERENCE_MAX_AGE_SECONDS:
+                raise AccountingPending('Cash allocation observation expired')
+            snap=self.ledger.snapshot();cap=self.store.settings()['capital_paise']
+            if (snap['revision']!=view['ledger_revision'] or type(cap) is not int
+                    or increment>cap-snap['netCapital'] or increment>cap-snap['cash']
+                    or self.ownership(snap)['pending_symbols']
+                    or any(r['state'] in OPEN for r in self.orders())):
+                raise AccountingPending('Allocation or ledger changed; prepare again')
+            day=now.date().isoformat()
+            key=stable_id('cash-allocation',self.user,day,snap['revision'],increment)
+            event=dict(type='deposit' if snap['funded'] else 'capital',date=day,
+                       amount=increment,reference=key)
+            self.ledger.submit(dict(id=key,revision=snap['revision'],event=event))
+            return True
+
     def eligibility(self, *, broker_cash, strategy_cash, broker_delivery, personal_quantity,
                     external_reserved=0, open_buys=None, open_sells=()):
         """Only normalized independently verified eligible cash/delivery evidence.

@@ -99,7 +99,8 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
                     reserved_buy_paise, open_buys, open_sells, verified_sellable, fee_reserve,
                     product='CNC', mtf_margin_bps=None, mtf_cash_cap_paise=None,
                     mtf_sellable=None, mtf_fee_reserve=None, indicative_quotes=None,
-                    allocated_capital_paise=None):
+                    allocated_capital_paise=None, proposed_allocation_paise=0,
+                    external_reserved_paise=0):
     """Consume a trusted Phase 04 plan and separately verified per-account inputs.
 
     Cash inputs are eligible CNC cash BEFORE the supplied open-order reservations;
@@ -135,21 +136,35 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
             q=(indicative_quotes or {}).get(s)
             reasons[s]=(f"Indicative only: ₹{q['price']} · {q['source']} · {q['quoteAt']}; not executable" if q else 'Verified executable quote/instrument unavailable')
     equity=cash+sum(amount(h['quantity'])*paise(prices[h['symbol']]) for h in held) if all(h['symbol'] in prices for h in held) else None
+    allocation=None if allocated_capital_paise is None else amount(allocated_capital_paise)
+    extra=amount(proposed_allocation_paise)
+    external=amount(external_reserved_paise)
+    if external>reserved:raise ValueError('External reservation exceeds total')
+    own_reserved=reserved-external
+    if extra and (product!='CNC' or allocation is None or eligible_strategy_cash_paise!=cash
+                  or eligible_broker_cash_paise is None or cash+extra>allocation
+                  or extra>max(0,amount(eligible_broker_cash_paise)-external-cash)):
+        raise ValueError('Invalid proposed broker-funded allocation')
+    sizing_cash=cash+extra
     available=None
     if eligible_strategy_cash_paise is not None and eligible_broker_cash_paise is not None:
-        available=max(0,min(cash,amount(eligible_strategy_cash_paise),amount(eligible_broker_cash_paise))-reserved)
+        # External broker orders consume broker cash; durable strategy
+        # reservations consume both balances. Never subtract either twice.
+        available=max(0,min(sizing_cash,amount(eligible_strategy_cash_paise)+extra,
+                            max(0,amount(eligible_broker_cash_paise)-external))-own_reserved)
     if product=='MTF':
         # No collateral or assumed leverage. Full notional reserved even when
         # independently reviewed margin is lower; offline MTF preview only.
         available=min(available,amount(mtf_cash_cap_paise)) if available is not None and mtf_cash_cap_paise is not None and callable(mtf_fee_reserve) else None
         verified_sellable=mtf_sellable or {}  # never use CNC delivery for MTF SELL
         if callable(mtf_fee_reserve):fee_reserve=mtf_fee_reserve
-    # A saved allocation is an intended budget, not a ledger deposit. Limit
-    # additional BUY exposure by marked strategy holdings and commitments.
-    allocation=None if allocated_capital_paise is None else amount(allocated_capital_paise)
-    sizing_equity=equity if allocation is None or equity is None else min(equity,allocation)
+    # A verified proposed contribution affects preview sizing, never actual
+    # ledger equity. Existing holdings and strategy reservations occupy budget.
+    sizing_equity=None if equity is None else equity+extra
+    if allocation is not None and sizing_equity is not None:
+        sizing_equity=min(sizing_equity,allocation)
     if allocation is not None and available is not None and equity is not None:
-        available=min(available,max(0,allocation-(equity-cash)-reserved))
+        available=min(available,max(0,allocation-(equity-cash)-own_reserved))
     initial_available=available
 
     def make(item,side,quantity,limit,fee):
@@ -207,12 +222,12 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
                 margin=(mtf_margin_bps or {}).get(s)
                 if type(margin) is not int or not 0<margin<=10000:
                     reasons[s]='Verified MTF scrip eligibility/margin unavailable';continue
-            if not plan['funded']:
-                reasons[s]='Awaiting actual portfolio funding';continue
+            if not plan['funded'] and not extra:
+                reasons[s]='Awaiting verified Dhan cash allocation';continue
             if not plan['risk']['known'] or denominator not in (3,6):
                 reasons[s]='Verified sizing risk unavailable';continue
-            if cash==0:
-                reasons[s]='Actual strategy cash is zero';continue
+            if sizing_cash==0:
+                reasons[s]='No allocated strategy cash available';continue
             if available is None:
                 reasons[s]='Verified eligible cash unavailable';continue
             if available==0:
@@ -237,8 +252,8 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
             symbols.add(s);sectors.add(sector)
     else:
         reasons['account']='Paused; no new tickets'
-    if not plan['funded'] and not held and mode!='Paused':
-        reasons['account']='Awaiting capital — no real portfolio funding; no orders'
+    if not plan['funded'] and not held and mode!='Paused' and not extra:
+        reasons['account']='Awaiting capital — no verified cash allocation; no orders'
     # Display decisions separately from order intents. Zero quantity never
     # creates a ticket or approval. A missing/stale price is not a live CMP.
     by_symbol={t['symbol']:t for t in tickets if t['side']=='BUY'}
@@ -251,10 +266,14 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
             action='BUY',reference_cmp=format(prices[s],'f') if s in prices else None,
             quote_source=q.source if s in prices and q is not None else None,
             intended_allocation_paise=intended//denominator if intended is not None and denominator in (3,6) and plan['risk']['known'] else None,
+            effective_allocation_paise=sizing_equity//denominator if sizing_equity is not None and denominator in (3,6) and plan['risk']['known'] else None,
             quantity=t['quantity'] if t else 0,
             reason=None if t else ('Paused' if mode=='Paused' else reasons.get(s,'Already processed or committed this session'))))
     return dict(user=user,trade_date=plan['trade_date'],signal_date=plan['signal_date'],equity_paise=equity,
-                allocated_capital_paise=allocation,eligible_buy_cash_paise=initial_available,remaining_buy_cash_paise=available,
+                ledger_revision=plan['ledger_revision'],strategy_ledger_cash_paise=cash,
+                broker_cash_cap_paise=eligible_broker_cash_paise,sizing_equity_paise=sizing_equity,
+                proposed_allocation_paise=extra,allocated_capital_paise=allocation,
+                eligible_buy_cash_paise=initial_available,remaining_buy_cash_paise=available,
                 recommendations=recommendations,tickets=tickets,reasons=reasons,preview_only=True)
 
 

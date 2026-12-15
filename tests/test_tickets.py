@@ -127,7 +127,7 @@ def test_three_gems_visible_without_funding_or_order_intents():
     assert r['tickets']==[] and r['eligible_buy_cash_paise']==0
     assert [v['symbol'] for v in r['recommendations']]==['A','B','C']
     assert all(v['quantity']==0 and v['reference_cmp']=='1000' and
-               v['intended_allocation_paise']==666666 and 'funding' in v['reason'] for v in r['recommendations'])
+               v['intended_allocation_paise']==666666 and 'allocation' in v['reason'] for v in r['recommendations'])
 
 
 def test_configured_budget_caps_real_buy_sizing_not_funding():
@@ -150,3 +150,33 @@ def test_missing_quote_and_unknown_risk_visible_but_never_ordered():
     x['plan']['risk']={'known':False,'denominator':None}
     r=prepare_tickets(**x)
     assert not r['tickets'] and all(v['quantity']==0 and v['intended_allocation_paise'] is None for v in r['recommendations'])
+
+
+@pytest.mark.parametrize('broker,expected',[(5000000,2000000),(2000000,2000000),
+    (1000000,1000000),(97946,97946),(0,0)])
+def test_unfunded_configured_budget_uses_verified_dhan_cash(broker,expected):
+    x=inputs();p=x['plan']
+    p.update(funded=False,cash_paise=0,holdings=[],vacancies=3,
+             buy_candidates=[dict(symbol=s,sector=k) for s,k in [('A','Auto'),('B','IT'),('C','Textile')]])
+    x.update(allocated_capital_paise=2000000,eligible_strategy_cash_paise=0,
+             eligible_broker_cash_paise=broker,proposed_allocation_paise=expected)
+    for s,q in list(x['quotes'].items()):
+        x['quotes'][s]=Quote(q.security_id,q.segment,q.source,'100',q.trade_at,q.received_at)
+    r=prepare_tickets(**x)
+    assert r['equity_paise']==0 and r['strategy_ledger_cash_paise']==0
+    assert r['eligible_buy_cash_paise']==expected and r['sizing_equity_paise']==expected
+    assert all(v['effective_allocation_paise']==expected//3 for v in r['recommendations'])
+    assert sum(t['quantity']*10200+t['fee_reserve_paise'] for t in r['tickets'])<=expected
+    assert len(r['tickets'])==(3 if expected else 0)
+
+
+def test_launch_cash_external_reservation_not_deducted_twice():
+    x=inputs();x['plan'].update(funded=False,cash_paise=0,holdings=[],vacancies=3)
+    x.update(allocated_capital_paise=2000000,eligible_strategy_cash_paise=0,
+             eligible_broker_cash_paise=1500000,proposed_allocation_paise=1400000,
+             reserved_buy_paise=100000,external_reserved_paise=100000)
+    r=prepare_tickets(**x)
+    assert r['eligible_buy_cash_paise']==1400000
+    assert r['equity_paise']==0
+    x['proposed_allocation_paise']=1500000
+    with pytest.raises(ValueError):prepare_tickets(**x)

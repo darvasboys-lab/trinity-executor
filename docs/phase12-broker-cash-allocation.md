@@ -1,0 +1,7 @@
+# Broker-backed configured allocation
+
+For an empty confirmed strategy account, the configured capital ceiling and verified Dhan CNC cash determine the effective starting budget. External open-order reservations are deducted from broker cash and durable strategy commitments from both limits. For an existing actual strategy, existing equity, cash and contributed capital remain tracked; unused configured contribution headroom may be filled only from newly verified available cash, not assumed deposits or replenishment of investment losses.
+
+Locked preparation remains a preview: it computes a potential allocation, does not transfer funds, and does not record fictitious cash in Trinity. The displayed actual ledger equity stays unchanged. The preview separates configured ceiling, verified broker cash, recorded cash, and effective per-slot budget. Existing risk denominator, whole shares, fees, quote rules, and personal ownership exclusions remain.
+
+A future separately authorized Manual CNC preparation may record a genuine cash designation using the existing UserLedger capital/deposit operation if a valid BUY preview needs it, and then refresh all evidence and ticket terms. It does not transfer money at the broker or backdate the strategy. Submission ignores any unrecorded proposed allocation. Existing hard locks remain None. No changes outside the Executor repository; no VM writes or real broker requests in tests.

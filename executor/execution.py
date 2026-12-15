@@ -499,8 +499,14 @@ class OfflineExecutor:
         if now>observed+timedelta(seconds=min(5,inputs['max_quote_age_seconds'])):
             raise TicketConflict('Execution quote fetch expired')
         # Keep external cash cap separate from journal reservations, to avoid double subtraction.
+        # Real execution may only spend cash already recorded in the actual
+        # ledger. A locked preview's proposed allocation is never spendable.
+        inputs.pop('proposed_allocation_paise',None)
         a,b=inputs['eligible_strategy_cash_paise'],inputs['eligible_broker_cash_paise']
-        eligible=max(0,min(plan['cash_paise'],a,b)-inputs['reserved_buy_paise']) if a is not None and b is not None else None
+        external=inputs.get('external_reserved_paise',0)
+        reserved=inputs['reserved_buy_paise']
+        if not 0<=external<=reserved:raise TicketConflict('Invalid reservation evidence')
+        eligible=max(0,min(plan['cash_paise'],a,max(0,b-external))-(reserved-external)) if a is not None and b is not None else None
         original_plan,original_inputs=plan,inputs
         plan,inputs=j.execution_commitments(plan,inputs)
         result=prepare_tickets(plan,user=j.user,mode=j.context()['mode'],now=now,
