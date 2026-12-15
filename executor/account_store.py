@@ -55,7 +55,6 @@ class AccountStore:
         self.db = directory / "executor.sqlite3"
         self.key = directory / "credentials.key"
         _create_once(self.db, b"")
-        _create_once(self.key, Fernet.generate_key())
         with self._connection() as conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS preferences (
                 id INTEGER PRIMARY KEY CHECK(id=1),
@@ -66,6 +65,11 @@ class AccountStore:
             conn.execute("""CREATE TABLE IF NOT EXISTS secrets (
                 id INTEGER PRIMARY KEY CHECK(id=1), ciphertext BLOB NOT NULL
             )""")
+            if conn.execute("SELECT 1 FROM secrets WHERE id=1").fetchone():
+                # Never silently generate a replacement key for existing secrets.
+                _check_file(self.key)
+            else:
+                _create_once(self.key, Fernet.generate_key())
 
     @contextmanager
     def _connection(self):
