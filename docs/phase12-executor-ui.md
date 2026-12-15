@@ -1,0 +1,7 @@
+# Approved execution-only Royal Gold WebUI
+
+Five private tabs: Overview, Tickets, Holdings, History, Setup. Same-origin six-item fixed bottom navigation, with Executor selected throughout. User and masked broker identity are visible on every tab. The visual reference is the approved five-screen mockup, not a new trading specification.
+
+Overview presents account connection/pairing, configured allocation, observed cash, effective preview budget, counts and observed job health. No indices, charts, duplicate strategy ranking or performance. Tickets separate actual BUY/SELL intents from zero-quantity blocked candidates; no synthetic order or price is generated. Missing observations are shown as unavailable, and saved preparation figures are dated. System health reflects API observations, not invented timer or backup state. Holdings, history, account setup, approval and pause behavior use existing APIs. No additional requests on render; no secrets or inline script/style.
+
+The preview artwork contained illustrative values and incorrect limits on blocked rows. Implementation deliberately uses real server-returned limits, states and quantities instead. No backend, strategy, ledger, broker or timer changes; both live locks remain intact. DOM fixture covers layout structure, tab selection, amounts, blocked rows, account clearing and existing actions. Real browser rendering is separately checked by the optional Chromium smoke script when available.

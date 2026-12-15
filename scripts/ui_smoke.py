@@ -30,6 +30,10 @@ def main():
         errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
         page.goto(BASE+'/executor/');page.get_by_text('UDIT · Manual Approval · CNC').wait_for();page.get_by_text('STALE',exact=True).wait_for()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert page.locator('.tm-global a[aria-current="page"]').inner_text().strip()=='Executor'
+        assert page.locator('.tm-global').evaluate("(e)=>getComputedStyle(e).position")=='fixed'
+        assert page.locator('#overview').get_by_text('Executor Status',exact=True).is_visible()
+        assert 'Three Gems' not in page.locator('#overview').inner_text()
         page.get_by_role('button',name='Holdings',exact=True).click();page.get_by_text('Strategy 28 · Personal 2',exact=False).wait_for();assert page.locator('img').count()==0
         page.get_by_role('button',name='Tickets',exact=True).click();page.get_by_role('button',name='Approve',exact=True).click();page.get_by_text('Saved. No order submitted.').wait_for();page.wait_for_timeout(150)
         assert ('POST','/api/trinity-executor/approve',{'version':'a'*64}) in calls
