@@ -53,7 +53,11 @@ def verify_feed(panel, status, archive, trade_day, is_session):
             and panel.get('date') == prior, 'Previous verified Trinity close unavailable')
     require(status.get('target') == prior and status.get('state') == 'CURRENT'
             and status.get('vault') == 'VERIFIED', 'Dashboard refresh not verified')
-    adjusted_symbols(panel)
+    adjusted=set(adjusted_symbols(panel))
+    quarantined=panel.get('quarantinedSymbols',[])
+    require(isinstance(quarantined,list) and all(isinstance(s,str) and s.strip() for s in quarantined),
+            'Invalid quarantined-symbol advisory')
+    require(adjusted==set(quarantined), 'Adjusted symbols are not fully and exactly quarantined')
     require(archive.get('date') == prior and archive.get('eligibilityAsOf') == panel.get('eligibilityAsOf'),
             'Signal archive does not match feed')
     dates = panel.get('sessions')
@@ -65,6 +69,8 @@ def verify_feed(panel, status, archive, trade_day, is_session):
     require(dates == expected, 'Verified session history has a gap')
     ranked = archive.get('ranked')
     require(isinstance(ranked, list) and isinstance(panel.get('ranked'), list), 'Ranking unavailable')
+    require(not any(r.get('symbol') in adjusted for rows in (ranked,panel['ranked']) for r in rows
+                    if isinstance(r,dict)), 'Adjusted symbol present in ranking')
     require(ranked == [{k:r[k] for k in ('symbol','sector','priority')} for r in panel['ranked']],
             'Archive ranking does not match feed')
     marks = archive.get('marks')
@@ -89,15 +95,29 @@ def holding_signal(holding, panel, dates, marks):
     if symbol in adjusted_symbols(panel):
         return {**wait,'reason':'Adjusted-price revision detected; review before acting'}
     sessions = [d for d in dates if d >= bought]
-    if not sessions or sessions[0] != bought or symbol not in marks:
+    if not sessions or symbol not in marks:
         return wait
     rows = {r[0]:r[1:] for r in panel.get('history',{}).get(symbol,[]) if isinstance(r,list) and len(r)==4}
-    if rows.get(dates[-1]) != marks[symbol]:
+    legacy_entry = False
+    if bought=='2026-12-11' and sessions[0]=='2026-12-14' and dates[0]=='2026-12-14':
+        legacy=panel.get('legacyPurchaseHistory')
+        if not isinstance(legacy,dict) or legacy.get('date')!=bought or legacy.get('source')!='checksum-verified point-in-time vault':
+            return wait
+        legacy_marks=legacy.get('marks')
+        values=legacy_marks.get(symbol) if isinstance(legacy_marks,dict) else None
+        if not (isinstance(values,list) and len(values)==3 and good(values[0]) and good(values[1])
+                and (values[2] is None or good(values[2]))):
+            return wait
+        sessions=[bought,*sessions]
+        rows[bought]=values
+        legacy_entry=True
+    if sessions[0]!=bought or rows.get(dates[-1])!=marks[symbol]:
         return wait
     entry, ema, activation = None, 20, None
     for d in sessions:
         row = rows.get(d)
-        if row is None or not all(good(v) for v in row):
+        if not (isinstance(row,list) and len(row)==3 and good(row[0]) and good(row[1])
+                and (good(row[2]) or (legacy_entry and d==bought=='2026-12-11' and row[2] is None))):
             return {**wait,'reason':'Missing verified history: '+d}
         close,e20,e30 = row
         if entry is None:
@@ -173,11 +193,12 @@ def build_plan(snapshot, panel, status, archive, trade_day, is_session):
     # The verified TM V2.0 ranking is the recommendation source. Funding,
     # cash, marks for existing holdings and sizing risk gate orders, not picks.
     candidates=[]
+    adjusted=set(adjusted_symbols(panel))
     for row in ranked:
         if len(candidates)>=vacancies:
             break
         s,sector=row['symbol'],row['sector']
-        if s in symbols or s in excluded or sector.casefold() in sectors:
+        if s in adjusted or s in symbols or s in excluded or sector.casefold() in sectors:
             continue
         candidates.append({'symbol':s,'sector':sector,'priority':row['priority'],'action':'BUY',
                            'allocation_denominator':risk['denominator']})

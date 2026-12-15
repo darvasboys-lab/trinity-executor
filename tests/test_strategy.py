@@ -87,7 +87,7 @@ def test_five_losses_exact_ten_sessions_and_nonloss_reset():
 
 @pytest.mark.parametrize('flag',['retained','preview','prelaunch','refreshIssue'])
 def test_unverified_feed(flag):
-    args=fixture();args[1][flag]=True;args[1]['adjustedSymbols']=['INDPRUD']
+    args=fixture();args[1][flag]=True;args[1]['adjustedSymbols']=args[1]['quarantinedSymbols']=['INDPRUD']
     with pytest.raises(SignalUnavailable):build_plan(*args)
 
 
@@ -177,7 +177,7 @@ def test_active_release_reader_is_read_only(tmp_path):
 def test_verified_feed_accepts_unrelated_adjusted_symbol():
     args=fixture()
     original=build_plan(*args)
-    args[1]['adjustedSymbols']=['INDPRUD']
+    args[1]['adjustedSymbols']=args[1]['quarantinedSymbols']=['INDPRUD']
     plan=build_plan(*args)
     assert plan['adjustedSymbols']==['INDPRUD']
     assert {k:v for k,v in plan.items() if k!='adjustedSymbols'}=={k:v for k,v in original.items() if k!='adjustedSymbols'}
@@ -185,7 +185,7 @@ def test_verified_feed_accepts_unrelated_adjusted_symbol():
 
 @pytest.mark.parametrize('field,value',[('verified',False),('vault','PENDING'),('state','BUILDING')])
 def test_adjusted_advisory_does_not_bypass_verification(field,value):
-    args=fixture();args[1]['adjustedSymbols']=['INDPRUD']
+    args=fixture();args[1]['adjustedSymbols']=args[1]['quarantinedSymbols']=['INDPRUD']
     (args[1] if field=='verified' else args[2])[field]=value
     with pytest.raises(SignalUnavailable):build_plan(*args)
 
@@ -193,7 +193,10 @@ def test_adjusted_advisory_does_not_bypass_verification(field,value):
 def test_adjusted_holding_waits_without_blocking_unrelated_candidates():
     args=fixture(rows=[[100,95,90],[94,95,90],[120,115,110]])
     assert build_plan(*args)['holdings'][0]['action']=='SELL'
-    args[1]['adjustedSymbols']=['A','INDPRUD']
+    # Quarantine applies to unranked symbols only; the held A still has a sealed mark.
+    args[1]['ranked']=[r for r in args[1]['ranked'] if r['symbol']!='A']
+    args[3]['ranked']=[r for r in args[3]['ranked'] if r['symbol']!='A']
+    args[1]['adjustedSymbols']=args[1]['quarantinedSymbols']=['A','INDPRUD']
     p=build_plan(*args)
     assert p['holdings'][0]['action']=='WAIT'
     assert 'Adjusted-price revision' in p['holdings'][0]['reason']
@@ -204,3 +207,95 @@ def test_adjusted_holding_waits_without_blocking_unrelated_candidates():
 def test_malformed_adjusted_advisory_rejected(value):
     args=fixture();args[1]['adjustedSymbols']=value
     with pytest.raises(SignalUnavailable):build_plan(*args)
+
+
+LEGACY_DAY='2026-12-11'
+LEGACY_SOURCE='checksum-verified point-in-time vault'
+
+
+def legacy_fixture(rows=None, entry=None):
+    args=fixture(rows=rows or [[100,95,90],[107.5,100,96],[104,105,99]],held=[holding(bought=LEGACY_DAY)])
+    args[1]['legacyPurchaseHistory']={'date':LEGACY_DAY,'source':LEGACY_SOURCE,
+                                    'marks':{'A':entry if entry is not None else [100,95,None]}}
+    return args
+
+
+@pytest.mark.parametrize('rows,action,ema,break_index',[
+    ([[100,95,90],[107.49,100,96],[104,103,99]],'HOLD',20,None),
+    ([[100,95,90],[107.5,100,96],[104,105,99]],'HOLD',30,None),
+    ([[100,95,90],[94,95,90],[120,110,100]],'SELL',20,1),
+    ([[100,95,90],[107.5,100,96],[98,105,99]],'SELL',30,2),
+    ([[107.5,100,95],[106,100,96],[108,105,99]],'HOLD',30,None),
+])
+def test_legacy_purchase_day_signals(rows,action,ema,break_index):
+    args=legacy_fixture(rows)
+    before=deepcopy(args[1])
+    h=build_plan(*args)['holdings'][0]
+    assert (h['action'],h['active_ema'])==(action,ema)
+    assert h['purchase_close']==100
+    assert h.get('break_date')==(DAYS[break_index] if break_index is not None else None)
+    if ema==30:
+        assert h['activation_date']==DAYS[0 if rows[0][0]>=107.5 else 1]
+    assert args[1]==before
+
+
+@pytest.mark.parametrize('mutation',['missing','wrong_date','wrong_source','missing_mark','bad_marks','short','zero_close','bad_ema20','bad_ema30','boolean','null_after_entry','other_purchase'])
+def test_legacy_invalid_history_waits(mutation):
+    args=legacy_fixture();panel=args[1];legacy=panel['legacyPurchaseHistory']
+    if mutation=='missing':panel.pop('legacyPurchaseHistory')
+    elif mutation=='wrong_date':legacy['date']='2026-12-10'
+    elif mutation=='wrong_source':legacy['source']='unverified'
+    elif mutation=='missing_mark':legacy['marks']={}
+    elif mutation=='bad_marks':legacy['marks']=[]
+    elif mutation=='short':legacy['marks']['A']=[100,95]
+    elif mutation=='zero_close':legacy['marks']['A']=[0,95,None]
+    elif mutation=='bad_ema20':legacy['marks']['A']=[100,None,None]
+    elif mutation=='bad_ema30':legacy['marks']['A']=[100,95,0]
+    elif mutation=='boolean':legacy['marks']['A']=[True,95,None]
+    elif mutation=='null_after_entry':panel['history']['A'][1][3]=None
+    else:args[0]['positions'][0]['bought']='2026-12-10'
+    assert build_plan(*args)['holdings'][0]['action']=='WAIT'
+
+
+def test_legacy_purchase_day_can_trigger_ema20_sell():
+    h=build_plan(*legacy_fixture(entry=[94,95,None]))['holdings'][0]
+    assert (h['action'],h['active_ema'],h['break_date'])==('SELL',20,LEGACY_DAY)
+
+
+def test_nonlegacy_purchase_cannot_use_missing_ema30():
+    args=fixture();args[1]['history']['A'][0][3]=None
+    assert build_plan(*args)['holdings'][0]['action']=='WAIT'
+
+
+@pytest.mark.parametrize('adjusted,quarantined',[
+    (['INDPRUD'],[]),([],['INDPRUD']),(['INDPRUD'],['OTHER']),
+    (['INDPRUD'],['INDPRUD','OTHER']),(['A'],['A']),
+    ([],True),([],['']),([],[None]),([],'INDPRUD'),
+])
+def test_quarantine_fail_closed(adjusted,quarantined):
+    args=fixture()
+    args[1].update(adjustedSymbols=adjusted,quarantinedSymbols=quarantined)
+    with pytest.raises(SignalUnavailable):build_plan(*args)
+
+
+def test_quarantine_missing_field_rejected_if_adjusted():
+    args=fixture();args[1]['adjustedSymbols']=['INDPRUD']
+    with pytest.raises(SignalUnavailable):build_plan(*args)
+
+
+@pytest.mark.parametrize('side',[1,3])
+def test_adjusted_symbol_in_either_ranking_rejected(side):
+    args=fixture()
+    args[1].update(adjustedSymbols=['A'],quarantinedSymbols=['A'])
+    other=3 if side==1 else 1
+    args[other]['ranked']=[r for r in args[other]['ranked'] if r['symbol']!='A']
+    with pytest.raises(SignalUnavailable,match='Adjusted symbol present in ranking'):build_plan(*args)
+
+
+def test_defense_in_depth_excludes_adjusted_buy(monkeypatch):
+    from executor import strategy
+    args=fixture(held=[])
+    original=strategy.verify_feed(*args[1:])
+    monkeypatch.setattr(strategy,'verify_feed',lambda *_:original)
+    args[1].update(adjustedSymbols=['A'],quarantinedSymbols=['A'])
+    assert [r['symbol'] for r in build_plan(*args)['buy_candidates']]==['B','C','D']
