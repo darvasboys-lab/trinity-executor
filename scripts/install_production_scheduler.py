@@ -33,6 +33,24 @@ def output(*args):
     return subprocess.check_output(args,text=True).strip()
 
 
+def backup_units(units, *, unit_dir=Path('/etc/systemd/system')):
+    """Copy existing units into a root-only directory, retaining metadata."""
+    allowed={f'trinity-executor-{job}.{kind}' for job in JOBS for kind in ('service','timer')}
+    if not units or not set(units).issubset(allowed):
+        raise ValueError('Unexpected unit in scheduler backup')
+    originals=[]
+    for name in units:
+        old=unit_dir/name
+        if old.is_symlink():raise ValueError('Refusing to replace symlinked unit: '+name)
+        if old.exists():
+            if not old.is_file():raise ValueError('Not a regular unit file: '+name)
+            originals.append(old)
+    saved=Path(output('sudo','mktemp','-d','/var/backups/trinity-executor-scheduler.XXXXXXXX'))
+    for old in originals:
+        run('sudo','cp','--preserve=mode,ownership,timestamps','--',str(old),str(saved/old.name))
+    return saved
+
+
 def main():
     home=Path.home()/'Trinity'
     p=argparse.ArgumentParser(description=__doc__)
@@ -76,7 +94,7 @@ def main():
         paths=[]
         for name,body in units.items():
             path=Path(stage)/name;path.write_text(body);path.chmod(0o600);paths.append(str(path))
-        run('systemd-analyze','verify',*paths)
+        run(*(['sudo'] if a.apply else []),'systemd-analyze','verify',*paths)
         print('Verified five job pairs; existing backup pair retained.',flush=True)
         if not a.apply:
             print('Review only; no systemd changes. Use --apply after verifying inputs.')
@@ -85,18 +103,15 @@ def main():
         for job in JOBS:
             if output('systemctl','show',f'trinity-executor-{job}.service','-p','ActiveState','--value') not in ('inactive','failed',''):
                 p.error('Scheduled job active; use a non-trading maintenance window')
-        # Preserve original local unit files in a timestamped private directory.
-        from datetime import datetime,timezone
-        saved=root/('scheduler-before-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f'))
-        saved.mkdir(mode=0o700)
-        for name in units:
-            old=Path('/etc/systemd/system')/name
-            if old.is_symlink():p.error('Refusing to replace symlinked unit: '+name)
-            if old.exists():
-                target=saved/name;target.write_bytes(old.read_bytes());target.chmod(0o600)
+        # Back up protected units as root; never expose existing contents or
+        # change their permissions just to make an unprivileged backup work.
+        saved=backup_units(units)
         publish_master_digest(master,a.master_sha256)
         # No release authorization environment or approval marker is created.
-        for path in paths:run('sudo','install','-m','644',path,'/etc/systemd/system/'+Path(path).name)
+        for path in paths:
+            name=Path(path).name
+            mode='600' if name.endswith('.service') else '644'
+            run('sudo','install','-o','root','-g','root','-m',mode,path,'/etc/systemd/system/'+name)
         run('sudo','systemctl','daemon-reload')
         timers=[f'trinity-executor-{job}.timer' for job in (*JOBS,'backup')]
         run('sudo','systemctl','enable','--now',*timers)
