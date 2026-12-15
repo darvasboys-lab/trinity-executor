@@ -1,8 +1,8 @@
 # Trinity Executor
 
-Independent execution companion for an actual equity portfolio. Manual Approval is the default; Automatic and Paused are planned. CNC delivery first; MTF is a later extension. No paper trading or model portfolio dependency.
+Independent execution companion for an actual equity portfolio. Manual Approval is the default; Automatic and Paused are saved preferences. CNC delivery first; MTF is a later extension. No paper trading or model portfolio dependency.
 
-**Phase 01 foundation only.** This release exposes a loopback health endpoint and provides an explicit private runtime directory initializer. It cannot connect to brokers, submit trades, or access account ledgers.
+**Phase 02 development.** The service exposes a loopback health endpoint and authenticated private settings with encrypted credentials. See [Phase 02](docs/PHASE_02.md). It cannot connect to brokers, submit trades, or access account ledgers.
 
 ## Local development (Python 3.11)
 

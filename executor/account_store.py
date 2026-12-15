@@ -1,31 +1,30 @@
-"""Phase 02: private settings and encrypted secrets; no broker or web routes."""
+"""Private account settings and encrypted credentials."""
 import os
 import re
 import sqlite3
 import stat
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
 from cryptography.fernet import Fernet
 from .paths import private_directory
 
-MODES = ("Manual Approval", "Automatic", "Paused")
+MODES = ('Manual Approval', 'Automatic', 'Paused')
 
 
 def _check_file(path):
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise PermissionError("Expected a private regular file")
-    if info.st_nlink != 1:
-        raise PermissionError("Hard-linked private file")
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or info.st_nlink != 1):
+        raise PermissionError('Expected a private regular file')
 
 
 def _create_once(path, data):
-    # Publish only a complete file, even if two initializers run together.
-    import tempfile
+    # Private directory; serialize initialization with the database transaction.
     fd, name = tempfile.mkstemp(dir=path.parent)
     try:
-        with os.fdopen(fd, "wb") as stream:
+        with os.fdopen(fd, 'wb') as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
@@ -39,34 +38,34 @@ def _create_once(path, data):
 
 
 class AccountStore:
-    """Internal storage for a server-verified account alias, never a request parameter."""
+    """Internal storage; alias must come from the verified server session."""
 
     def __init__(self, root: Path, alias: str):
-        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", alias):
-            raise ValueError("Invalid account alias")
+        if not re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', alias):
+            raise ValueError('Invalid account alias')
         root = root.expanduser().absolute()
-        if root.name != "executor":
-            raise ValueError("Invalid runtime root")
-        directory = root / "users" / alias
-        for path in (root, root / "users", directory):
+        if root.name != 'executor':
+            raise ValueError('Invalid runtime root')
+        directory = root / 'users' / alias
+        for path in (root, root / 'users', directory):
             if not path.is_dir():
-                raise FileNotFoundError("Account not provisioned")
+                raise FileNotFoundError('Account not provisioned')
             private_directory(path)
-        self.db = directory / "executor.sqlite3"
-        self.key = directory / "credentials.key"
-        _create_once(self.db, b"")
+        self.db = directory / 'executor.sqlite3'
+        self.key = directory / 'credentials.key'
+        _create_once(self.db, b'')
         with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
             conn.execute("""CREATE TABLE IF NOT EXISTS preferences (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 mode TEXT NOT NULL CHECK(mode IN ('Manual Approval','Automatic','Paused')),
                 capital_paise INTEGER CHECK(capital_paise >= 0)
             )""")
-            conn.execute("INSERT OR IGNORE INTO preferences VALUES (1, 'Manual Approval', NULL)")
-            conn.execute("""CREATE TABLE IF NOT EXISTS secrets (
-                id INTEGER PRIMARY KEY CHECK(id=1), ciphertext BLOB NOT NULL
-            )""")
-            if conn.execute("SELECT 1 FROM secrets WHERE id=1").fetchone():
-                # Never silently generate a replacement key for existing secrets.
+            if 'resume_mode' not in {r[1] for r in conn.execute('PRAGMA table_info(preferences)')}:
+                conn.execute("ALTER TABLE preferences ADD COLUMN resume_mode TEXT NOT NULL DEFAULT 'Manual Approval'")
+            conn.execute("INSERT OR IGNORE INTO preferences(id, mode, capital_paise) VALUES (1, 'Manual Approval', NULL)")
+            conn.execute('CREATE TABLE IF NOT EXISTS secrets (id INTEGER PRIMARY KEY CHECK(id=1), ciphertext BLOB NOT NULL)')
+            if conn.execute('SELECT 1 FROM secrets WHERE id=1').fetchone():
                 _check_file(self.key)
             else:
                 _create_once(self.key, Fernet.generate_key())
@@ -74,6 +73,10 @@ class AccountStore:
     @contextmanager
     def _connection(self):
         _check_file(self.db)
+        for suffix in ('-journal', '-wal', '-shm'):
+            sidecar = Path(str(self.db) + suffix)
+            if sidecar.exists() or sidecar.is_symlink():
+                _check_file(sidecar)
         conn = sqlite3.connect(self.db, timeout=5)
         try:
             with conn:
@@ -83,41 +86,64 @@ class AccountStore:
 
     def settings(self):
         with self._connection() as conn:
-            mode, capital = conn.execute(
-                "SELECT mode, capital_paise FROM preferences WHERE id=1"
-            ).fetchone()
-        return {"mode": mode, "capital_paise": capital}
+            mode, capital = conn.execute('SELECT mode, capital_paise FROM preferences WHERE id=1').fetchone()
+        return {'mode': mode, 'capital_paise': capital}
+
+    def configure(self, *, mode=None, capital_paise=None, credentials=None):
+        if mode is not None and mode not in MODES:
+            raise ValueError('Invalid trading preference')
+        if capital_paise is not None and (type(capital_paise) is not int or not 0 <= capital_paise <= 2**53-1):
+            raise ValueError('Invalid allocated capital')
+        ciphertext = None
+        if credentials is not None:
+            if not isinstance(credentials, bytes) or not 0 < len(credentials) <= 65536:
+                raise ValueError('Invalid credential payload')
+            ciphertext = self._cipher().encrypt(credentials)
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if mode == 'Paused':
+                conn.execute("UPDATE preferences SET resume_mode=CASE WHEN mode='Paused' THEN resume_mode ELSE mode END, mode='Paused' WHERE id=1")
+            elif mode is not None:
+                conn.execute('UPDATE preferences SET mode=?, resume_mode=? WHERE id=1', (mode, mode))
+            if capital_paise is not None:
+                conn.execute('UPDATE preferences SET capital_paise=? WHERE id=1', (capital_paise,))
+            if ciphertext is not None:
+                conn.execute('INSERT OR REPLACE INTO secrets VALUES (1, ?)', (ciphertext,))
 
     def set_mode(self, mode):
         if mode not in MODES:
-            raise ValueError("Invalid trading preference")
-        with self._connection() as conn:
-            conn.execute("UPDATE preferences SET mode=? WHERE id=1", (mode,))
+            raise ValueError('Invalid trading preference')
+        self.configure(mode=mode)
 
     def set_capital(self, paise):
-        # Initial allocated capital only; actual equity will come from the existing ledger.
-        if type(paise) is not int or not 0 <= paise <= 2**63 - 1:
-            raise ValueError("Capital must be nonnegative integer paise")
-        with self._connection() as conn:
-            conn.execute("UPDATE preferences SET capital_paise=? WHERE id=1", (paise,))
+        if type(paise) is not int:
+            raise ValueError('Invalid capital')
+        self.configure(capital_paise=paise)
+
+    def set_pause(self, paused):
+        if type(paused) is not bool:
+            raise ValueError('Invalid pause setting')
+        if paused:
+            self.set_mode('Paused')
+        else:
+            with self._connection() as conn:
+                conn.execute("UPDATE preferences SET mode=resume_mode WHERE id=1 AND mode='Paused'")
 
     def _cipher(self):
         _check_file(self.key)
         return Fernet(self.key.read_bytes())
 
     def save_credentials(self, payload: bytes):
-        if not isinstance(payload, bytes) or not payload or len(payload) > 65536:
-            raise ValueError("Invalid credential payload")
-        ciphertext = self._cipher().encrypt(payload)
-        with self._connection() as conn:
-            conn.execute("INSERT OR REPLACE INTO secrets VALUES (1, ?)", (ciphertext,))
+        if not isinstance(payload, bytes):
+            raise ValueError('Invalid credential payload')
+        self.configure(credentials=payload)
 
     def has_credentials(self):
         with self._connection() as conn:
-            return conn.execute("SELECT 1 FROM secrets WHERE id=1").fetchone() is not None
+            return conn.execute('SELECT 1 FROM secrets WHERE id=1').fetchone() is not None
 
     def load_credentials(self):
-        """Internal broker use only; never return plaintext from a web endpoint."""
+        """Internal broker use only; never exposed by HTTP."""
         with self._connection() as conn:
-            row = conn.execute("SELECT ciphertext FROM secrets WHERE id=1").fetchone()
+            row = conn.execute('SELECT ciphertext FROM secrets WHERE id=1').fetchone()
         return None if row is None else self._cipher().decrypt(row[0])

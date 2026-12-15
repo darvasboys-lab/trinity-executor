@@ -1,10 +1,111 @@
-"""Loopback-only service foundation; no broker or account operations."""
-from fastapi import FastAPI
+"""Phase 02: authenticated settings only. No broker calls or order routes."""
+import json
+import os
+import sqlite3
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+
 from . import __version__
+from .account_store import AccountStore
+from .auth import SessionAuth
 
-app = FastAPI(title="Trinity Executor", version=__version__, docs_url=None,
-              redoc_url=None, openapi_url=None)
+PREFIX = '/api/trinity-executor'
 
-@app.get("/healthz")
-def health() -> dict[str, str]:
-    return {"service": "trinity-executor", "version": __version__, "status": "ok", "phase": "01"}
+
+class Credentials(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    client_id: SecretStr
+    access_token: SecretStr | None = None
+    api_key: SecretStr | None = None
+    api_secret: SecretStr | None = None
+    pin: SecretStr | None = None
+    totp_secret: SecretStr | None = None
+
+    @model_validator(mode='after')
+    def validate_credentials(self):
+        values = self.payload()
+        if any(not 0 < len(v) <= 4096 or not v.strip() for v in values.values()):
+            raise ValueError('Invalid credential value')
+        if not (values.get('access_token') or (values.get('pin') and values.get('totp_secret'))):
+            raise ValueError('Provide token or PIN and TOTP secret')
+        return self
+
+    def payload(self):
+        return {k: v.get_secret_value() for k in type(self).model_fields if (v := getattr(self, k)) is not None}
+
+
+class Setup(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    mode: Literal['Manual Approval', 'Automatic', 'Paused'] | None = None
+    capital_paise: int | None = Field(default=None, ge=0, le=2**53-1)
+    product: Literal['CNC'] = 'CNC'
+    credentials: Credentials | None = None
+
+
+class Pause(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    paused: bool
+
+
+def create_app(root: Path | None = None, auth: SessionAuth | None = None):
+    app = FastAPI(title='Trinity Executor', version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware('http')
+    async def no_cache(request, call_next):
+        response = await call_next(request)
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        # FastAPI's default validation response may echo credential input.
+        return JSONResponse({'detail': 'Invalid request fields'}, status_code=422)
+
+    def account(request, write=False):
+        if root is None or auth is None:
+            raise HTTPException(503, 'Executor not configured')
+        user = auth.verify(request, write=write)
+        try:
+            return user, AccountStore(root, user)
+        except (OSError, sqlite3.Error, ValueError):
+            raise HTTPException(503, 'Private account storage unavailable') from None
+
+    def status(user, store):
+        return {'user': user, **store.settings(), 'product': 'CNC', 'credentials_saved': store.has_credentials(), 'broker_connected': False}
+
+    @app.get('/healthz')
+    def health():
+        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '02'}
+
+    @app.get(PREFIX + '/status')
+    def get_status(request: Request):
+        user, store = account(request)
+        return status(user, store)
+
+    @app.post(PREFIX + '/setup')
+    def setup(request: Request, body: Setup):
+        user, store = account(request, True)
+        try:
+            store.configure(mode=body.mode, capital_paise=body.capital_paise,
+                            credentials=json.dumps(body.credentials.payload()).encode() if body.credentials else None)
+        except (OSError, ValueError, sqlite3.Error):
+            raise HTTPException(503, 'Unable to save private settings') from None
+        return status(user, store)
+
+    @app.post(PREFIX + '/pause')
+    def pause(request: Request, body: Pause):
+        user, store = account(request, True)
+        store.set_pause(body.paused)
+        return status(user, store)
+
+    return app
+
+
+origin = os.environ.get('TRINITY_PUBLIC_ORIGIN')
+root = Path(os.environ.get('TRINITY_EXECUTOR_ROOT', str(Path.home() / 'Trinity' / 'executor')))
+app = create_app(root, SessionAuth(origin) if origin else None)

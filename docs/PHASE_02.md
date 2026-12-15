@@ -1,11 +1,15 @@
-# Phase 02 — account storage and existing login
+# Phase 02 — existing login and private settings
 
-Status: in development; not a production release.
+Implemented: existing same-origin Trinity session validation at the fixed loopback session endpoint; separate per-user databases; per-account encrypted credentials; write-only setup; Manual Approval default, Automatic, Paused, and resume to the previous mode; CNC only. Initial allocated capital is stored in paise; actual equity comes from the existing ledger in subsequent phases. No trading routes, broker calls, paper portfolio, or production changes.
 
-Implemented: separate account SQLite files, initial allocated capital stored as integer paise, Manual Approval default with Automatic and Paused preferences, per-account Fernet encryption keys, internal credential read/write and presence checks. Runtime directories must be provisioned explicitly. No account or credential files belong in source control. The initial capital setting is not a substitute for actual portfolio equity; the existing portfolio ledger will provide that in later phases.
+## Local setup and interface
 
-The key and database are both private runtime files. A copy of the database alone does not reveal credentials; a compromise of the service account or both files can. Recovery must preserve the matching key securely. Missing keys for existing credentials are not recreated.
+Provision the two approved local accounts using the existing paths initializer. Set TRINITY_PUBLIC_ORIGIN to the existing HTTPS origin (without a path), and optionally TRINITY_EXECUTOR_ROOT to the private runtime root. Do not expose the service publicly. The service binds to 127.0.0.1:8775. Nginx integration is a later deployment step.
 
-Remaining: inspect and verify the deployed Trinity session and CSRF interfaces, map authenticated identities to configured aliases without trusting request-supplied aliases, expose authenticated settings and write-only credential setup, test real session isolation and Python 3.11 compatibility. No new login or broker connection. The current HTTP application still exposes only its Phase 01 health route. No trading behavior or deployment change.
+- GET /api/trinity-executor/status — same-origin session cookie, returns personal mode, initial capital, CNC, credential presence, and broker connection status (false in Phase 02).
+- POST /api/trinity-executor/setup — same-origin session cookie, Origin, X-Trinity-Action: executor-v1 and existing X-Trinity-CSRF; optional mode, capital_paise and complete credentials object. Fields: client_id and access_token or PIN and TOTP secret; optional api_key and api_secret. Credential format is preliminary until Phase 03 validates supported broker authentication. Never returns secrets.
+- POST /api/trinity-executor/pause — same headers; boolean paused. Resuming restores previous non-paused mode.
 
-Run the test suite from the executor directory after installing requirements-dev.txt. Nested Actions configuration is not active until the standalone repository exists. Do not claim test completion based on the presence of test files.
+The key and DB are private runtime files. Backups must preserve the matching key securely. No secrets, private configuration, or runtime files belong in Git. The HTTP layer rejects user selection from the request body.
+
+Testing: local Python 3.13 service smoke and mocked session tests; full Python 3.11 production and real session verification remain pending. No live account or production service used in tests.

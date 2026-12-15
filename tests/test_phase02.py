@@ -1,0 +1,96 @@
+import json
+import sqlite3
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from executor.app import create_app, PREFIX
+from executor.auth import SessionAuth, SESSION_URL
+from executor.account_store import AccountStore
+from executor.paths import initialize
+from cryptography.fernet import InvalidToken
+
+ORIGIN = 'https://trinity.example.test'
+SECRET = 'test-only-token-not-real'
+
+
+@pytest.fixture
+def env(tmp_path):
+    root = tmp_path / 'executor'
+    initialize(root, ('udit', 'aman'))
+    def upstream(request):
+        assert str(request.url) == SESSION_URL
+        assert request.headers['host'] == '127.0.0.1:8765'
+        assert request.headers['sec-fetch-site'] == 'same-origin'
+        user = request.headers['cookie'].split('=', 1)[1]
+        if user == 'offline':
+            raise httpx.ConnectError('offline')
+        if user == 'expired':
+            return httpx.Response(200, json={'authenticated': False})
+        return httpx.Response(200, json={'authenticated': True, 'user': user, 'csrf': user+'-csrf'})
+    app = create_app(root, SessionAuth(ORIGIN, transport=httpx.MockTransport(upstream)))
+    return root, TestClient(app)
+
+
+def headers(user='udit', **extra):
+    return {'Cookie': '__Host-trinity='+user, 'Sec-Fetch-Site':'same-origin',
+            'Origin':ORIGIN, 'X-Trinity-CSRF':user+'-csrf', 'X-Trinity-Action':'executor-v1', **extra}
+
+
+def test_isolation_and_write_only_credentials(env):
+    root, client = env
+    u = client.post(PREFIX+'/setup', headers=headers(), json={'mode':'Automatic','capital_paise':12345,'credentials':{'client_id':'example','access_token':SECRET}})
+    assert u.status_code == 200, u.text
+    assert u.json()['credentials_saved'] and SECRET not in u.text
+    assert u.headers['cache-control'] == 'private, no-store'
+    a = client.get(PREFIX+'/status', headers=headers('aman', **{'X-Trinity-User':'udit'}))
+    assert a.json()['user']=='aman' and a.json()['mode']=='Manual Approval'
+    assert not a.json()['credentials_saved'] and a.json()['capital_paise'] is None
+    one, two = AccountStore(root,'udit'), AccountStore(root,'aman')
+    assert json.loads(one.load_credentials())['access_token']==SECRET
+    assert SECRET.encode() not in one.db.read_bytes() and two.load_credentials() is None
+    with sqlite3.connect(one.db) as c:
+        cipher=c.execute('SELECT ciphertext FROM secrets').fetchone()[0]
+    with pytest.raises(InvalidToken):
+        two._cipher().decrypt(cipher)
+    assert one.db.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize('changes,expected', [({'X-Trinity-CSRF':'bad'},403),({'Origin':'https://elsewhere.test'},403),({'Sec-Fetch-Site':'cross-site'},403),({'X-Trinity-Action':'wrong'},403),({'Cookie':'__Host-trinity=expired'},401),({'Cookie':'__Host-trinity=offline'},503),({'Cookie':'__Host-trinity=unknown'},403)])
+def test_denied_requests_do_not_save(env,changes,expected):
+    root, client=env
+    r=client.post(PREFIX+'/setup',headers=headers(**changes),json={'mode':'Automatic'})
+    assert r.status_code==expected
+    assert not (root/'users'/'udit'/'executor.sqlite3').exists()
+
+
+@pytest.mark.parametrize('body',[{'user':'aman'},{'product':'MTF'},{'mode':'DRY_RUN'},{'capital_paise':True},{'capital_paise':-1},{'credentials':{'client_id':'test','access_token':{'secret':SECRET}}},{'credentials':{'client_id':'test'}}])
+def test_bad_input_not_echoed(env,body):
+    _,client=env
+    r=client.post(PREFIX+'/setup',headers=headers(),json=body)
+    assert r.status_code==422 and SECRET not in r.text
+
+
+def test_pause_resumes_previous_mode(env):
+    root,client=env
+    client.post(PREFIX+'/setup',headers=headers(),json={'mode':'Automatic'})
+    for _ in range(2):
+        assert client.post(PREFIX+'/pause',headers=headers(),json={'paused':True}).json()['mode']=='Paused'
+    assert client.post(PREFIX+'/pause',headers=headers(),json={'paused':False}).json()['mode']=='Automatic'
+    assert AccountStore(root,'udit').settings()['mode']=='Automatic'
+
+
+def test_no_session_no_trades(env):
+    _,client=env
+    assert client.get(PREFIX+'/status',headers={'Sec-Fetch-Site':'same-origin'}).status_code==401
+    for path in ('/approve','/test-dhan','/plan'):
+        assert client.post(PREFIX+path,headers=headers(),json={}).status_code==404
+
+
+def test_key_loss_not_replaced(env):
+    root,_=env
+    one=AccountStore(root,'udit')
+    one.save_credentials(b'fake')
+    one.key.unlink()
+    with pytest.raises(FileNotFoundError):
+        AccountStore(root,'udit')
+    assert not one.key.exists()
