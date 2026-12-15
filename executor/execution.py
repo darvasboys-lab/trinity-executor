@@ -1,5 +1,5 @@
 """Durable order lifecycle and Dhan v2 contract; reviewed release gate hard-locked."""
-from datetime import time, timedelta
+from datetime import datetime, time, timedelta
 from concurrent.futures import ThreadPoolExecutor, wait
 from decimal import Decimal
 from threading import Event
@@ -8,7 +8,7 @@ import fcntl
 from hashlib import sha256
 import json
 
-from .tickets import TicketJournal, TicketConflict, paise, ticket_version, prepare_tickets
+from .tickets import TicketJournal, TicketConflict, paise, ticket_version, prepare_tickets, reviewed_mtf, mtf_cash_cap, product_fee
 from .instruments import validate_tick_price
 
 OPEN = ('CLAIMED', 'UNKNOWN', 'ACK', 'PARTIAL', 'CANCEL_PENDING')
@@ -48,6 +48,7 @@ def phase10_authorization(store):
 # A future separately audited release must bind this constant to its reviewed
 # commit. No environment variable, HTTP request or marker alone can unlock it.
 LIVE_CNC_RELEASE = None
+LIVE_MTF_RELEASE = None
 
 
 def route_fingerprint(store):
@@ -59,11 +60,21 @@ def route_fingerprint(store):
 
 
 def cnc_authorization(store, *, fixture_release=None):
-    """Account/route/release-bound marker. Fixture approval is never live approval."""
+    return _product_authorization(store,'CNC',fixture_release=fixture_release)
+
+
+def mtf_authorization(store, *, fixture_release=None):
+    return _product_authorization(store,'MTF',fixture_release=fixture_release)
+
+
+def _product_authorization(store, product, *, fixture_release=None):
+    """Independent account/route/release marker; fixtures never unlock live."""
+    if product not in ('CNC','MTF'):raise ValueError('Unknown product')
+    phase,release=(10,LIVE_CNC_RELEASE) if product=='CNC' else (11,LIVE_MTF_RELEASE)
     from .account_store import _check_file
     from .dhan import credentials
     root=store.db.parent.parent.parent
-    path=store.db.parent/'LIVE_CNC_APPROVED.local.json'
+    path=store.db.parent/('LIVE_'+product+'_APPROVED.local.json')
     evidence='ABSENT';enabled=False
     if path.exists() or path.is_symlink():
         evidence='INVALID'
@@ -72,7 +83,7 @@ def cnc_authorization(store, *, fixture_release=None):
             if path.stat().st_size>4096:raise ValueError('Invalid authorization')
             data=json.loads(path.read_text());cfg=credentials(store)
             if (set(data)!={'phase','user','client_id','route_sha256','release_sha','approved'} or
-                data['phase']!=10 or data['user']!=store.db.parent.name or data['client_id']!=cfg['client_id'] or
+                data['phase']!=phase or data['user']!=store.db.parent.name or data['client_id']!=cfg['client_id'] or
                 data['route_sha256']!=route_fingerprint(store) or data['approved'] is not True or
                 not isinstance(data['release_sha'],str) or len(data['release_sha'])!=40 or
                 any(c not in '0123456789abcdef' for c in data['release_sha'])):raise ValueError('Invalid authorization')
@@ -82,16 +93,16 @@ def cnc_authorization(store, *, fixture_release=None):
                 marker=root/'DRY_RUN';_check_file(marker)
                 enabled=(root.parent.name=='rehearsal' and marker.read_text()=='trinity-isolated-verification-v1\n' and data['release_sha']==fixture_release)
             else:
-                enabled=bool(not rehearsal and LIVE_CNC_RELEASE and data['release_sha']==LIVE_CNC_RELEASE)
+                enabled=bool(not rehearsal and release and data['release_sha']==release)
             if enabled:evidence='FIXTURE_APPROVED' if fixture_release is not None else 'APPROVED'
         except Exception:pass
-    return {'enabled':enabled,'phase':10 if enabled else 9,'authorization_evidence':evidence,
+    return {'enabled':enabled,'phase':phase if enabled else 9,'authorization_evidence':evidence,
             'reason':'FIXTURE_ONLY' if enabled and fixture_release else 'APPROVED' if enabled else 'PHASE_09_HARD_LOCK'}
 
 
 def payload(ticket, correlation, client_id, tick):
-    if ticket['product'] != 'CNC' or ticket['side'] not in ('BUY','SELL'):
-        raise ValueError('CNC only')
+    if ticket['product'] not in ('CNC','MTF') or ticket['side'] not in ('BUY','SELL'):
+        raise ValueError('Unsupported product or side')
     q=ticket['quantity']
     if type(q) is not int or q<=0 or not client_id:
         raise ValueError('Invalid order terms')
@@ -99,7 +110,7 @@ def payload(ticket, correlation, client_id, tick):
     if ticket.get('order_type',kind)!=kind:raise ValueError('Unexpected order type')
     price=validate_tick_price(ticket['limit_price'],tick) if kind=='LIMIT' else 0
     return dict(dhanClientId=client_id,correlationId=correlation,transactionType=ticket['side'],
-                exchangeSegment='NSE_EQ',productType='CNC',orderType=kind,validity='DAY',
+                exchangeSegment='NSE_EQ',productType=ticket['product'],orderType=kind,validity='DAY',
                 securityId=str(ticket['security_id']),quantity=q,price=price,afterMarketOrder=False)
 
 
@@ -152,12 +163,13 @@ class ExecutionJournal(TicketJournal):
                 raise TicketConflict('Not approved or already claimed')
             if mode not in ('Manual Approval','Automatic') or ticket['mode']!=mode:
                 raise TicketConflict('Mode changed')
+            if ticket['side']=='BUY' and ticket['product']!=self._product(db):raise TicketConflict('Product preference changed')
             changed=fresh.get('ledger_revision')!=ticket['ledger_revision'] or ticket_version(fresh)!=ticket['terms_version']
             if changed:
                 if not reprice:
                     raise TicketConflict('Material terms changed; refresh approval')
                 fixed=('user','strategy','signal_date','trade_date','symbol','sector','security_id','side','product','order_type','mode')
-                if any(fresh.get(k)!=ticket.get(k) for k in fixed):
+                if any(fresh.get(k)!=ticket.get(k) for k in fixed) or (mode=='Manual Approval' and fresh.get('mtf_terms')!=ticket.get('mtf_terms')):
                     raise TicketConflict('Material identity changed; refresh approval')
                 original=dict(ticket)
                 ticket=dict(fresh)
@@ -196,7 +208,9 @@ class ExecutionJournal(TicketJournal):
                 at=self._clock(clock())
                 if at.date()!=now.date() or not time(15,20)<=at.time()<time(15,25) or (deadline is not None and at>deadline):
                     raise TicketConflict('Quote fetch or submission window expired before claim')
-            correlation='tm'+sha256(f"{self.user}:{ticket['trade_date']}:{ticket['side']}:{ticket['symbol']}".encode()).hexdigest()[:28]
+            identity=f"{self.user}:{ticket['trade_date']}:{ticket['side']}:{ticket['symbol']}"
+            if ticket['product']=='MTF':identity+=':MTF'
+            correlation='tm'+sha256(identity.encode()).hexdigest()[:28]
             request=payload(ticket,correlation,client_id,tick)
             db.execute('INSERT INTO broker_orders(user,version,correlation,client_id) VALUES (?,?,?,?)',(self.user,version,correlation,client_id))
             db.execute("UPDATE order_intents SET state='CLAIMED' WHERE user=? AND version=?",(self.user,version))
@@ -261,7 +275,7 @@ class ExecutionJournal(TicketJournal):
             if row is None: raise ValueError('Unknown order')
             raw,state,corr,cid,oid,oldfilled,cancel=row; t=json.loads(raw)
             expected=dict(client_id=cid,correlation=corr,security_id=t['security_id'],side=t['side'],quantity=t['quantity'])
-            if any(report.get(k)!=v for k,v in expected.items()) or not report.get('order_id') or oid not in (None,report['order_id']):
+            if report.get('product','CNC')!=t.get('product','CNC') or any(report.get(k)!=v for k,v in expected.items()) or not report.get('order_id') or oid not in (None,report['order_id']):
                 raise ValueError('Broker identity or order mismatch')
             status=report['status']; filled=report['filled']; trades=report['trades']
             if status not in ('OPEN','UNKNOWN',*FINAL) or type(filled) is not int or not oldfilled<=filled<=t['quantity'] or not isinstance(trades,list):
@@ -330,6 +344,7 @@ class OfflineExecutor:
 
     def submit(self,version,fresh,*,tick,eligible_cash=None,sellable=None,deadline=None,reprice=False,fee_reserve=None):
         j=self.journal
+        if fresh.get('product','CNC')!=getattr(self.broker,'product','CNC'):raise TicketConflict('Broker product mismatch')
         request=j.claim(version,fresh,self.clock(),client_id=self.broker.client_id,tick=tick,eligible_cash=eligible_cash,sellable=sellable,reprice=reprice,fee_reserve=fee_reserve,deadline=deadline,clock=self.clock)
         # A crash after claim is ambiguous; reconcile only, never re-place.
         if not j.preflight(version,self.clock()):return
@@ -352,7 +367,7 @@ class OfflineExecutor:
     def poll(self):
         j=self.journal
         for row in j.orders():
-            if row['client_id']!=self.broker.client_id or row['state'] not in OPEN:continue
+            if row['client_id']!=self.broker.client_id or row.get('product','CNC')!=getattr(self.broker,'product','CNC') or row['state'] not in OPEN:continue
             try:j.reconcile(row['version'],self.broker.lookup(row['correlation']))
             except Exception:j.note(row['version'],'Broker observation unavailable or inconsistent')
 
@@ -370,7 +385,7 @@ class OfflineExecutor:
     def _cutoff(self):
         j=self.journal;now=j._clock(self.clock())
         def due(row):
-            return row['client_id']==self.broker.client_id and (row['trade_date']<now.date().isoformat() or (row['trade_date']==now.date().isoformat() and now.time()>=time(15,25)))
+            return row['client_id']==self.broker.client_id and row.get('product','CNC')==getattr(self.broker,'product','CNC') and (row['trade_date']<now.date().isoformat() or (row['trade_date']==now.date().isoformat() and now.time()>=time(15,25)))
         # Brief opportunistic refresh in parallel. Slow lookup cannot hold the
         # alert or cancellation hostage. All transport calls must be bounded.
         initial=[r for r in j.orders() if due(r) and r['state'] in OPEN]
@@ -386,7 +401,7 @@ class OfflineExecutor:
         tasks=[]
         def alert(row,started):
             prior=row['alert_body']
-            event=prior or dict(user=j.user,symbol=row['symbol'],order_ref=row['order_id'] or row['correlation'],filled=row['filled'],remaining=row['quantity']-row['filled'],timestamp=now.isoformat(),cancel_state='NOT_REQUESTED' if row['cancel_state']=='NONE' else row['cancel_state'],status=row['state'],warning='Last confirmed fills; do not overlap while cancellation unconfirmed.')
+            event=prior or dict(user=j.user,symbol=row['symbol'],product=row.get('product','CNC'),order_ref=row['order_id'] or row['correlation'],filled=row['filled'],remaining=row['quantity']-row['filled'],timestamp=now.isoformat(),cancel_state='NOT_REQUESTED' if row['cancel_state']=='NONE' else row['cancel_state'],status=row['state'],warning='Last confirmed fills; do not overlap while cancellation unconfirmed.')
             j.remember_alert(row['version'],event)
             if prior and (row['filled']!=prior['filled'] or row['state']!=prior['status'] or row['cancel_state']!=prior['cancel_state']):
                 event={**event,'latest_filled':row['filled'],'latest_status':row['state'],'latest_cancel_state':row['cancel_state']}
@@ -443,7 +458,7 @@ class OfflineExecutor:
         original_plan,original_inputs=plan,inputs
         plan,inputs=j.execution_commitments(plan,inputs)
         result=prepare_tickets(plan,user=j.user,mode=j.context()['mode'],now=now,**inputs)
-        fresh=next((t for t in result['tickets'] if (t['symbol'],t['side'])==(saved['symbol'],saved['side'])),None)
+        fresh=next((t for t in result['tickets'] if (t['symbol'],t['side'],t.get('product','CNC'))==(saved['symbol'],saved['side'],saved.get('product','CNC'))),None)
         if fresh is None:raise TicketConflict('Current ticket no longer eligible')
         used={fresh['symbol']}|({h['symbol'] for h in plan['holdings']} if fresh['side']=='BUY' else set())
         deadline=min([observed+timedelta(seconds=min(5,inputs['max_quote_age_seconds']))]+[inputs['quotes'][symbol].received_at+timedelta(seconds=min(5,inputs['max_quote_age_seconds'])) for symbol in used])
@@ -456,8 +471,17 @@ class OfflineExecutor:
                 try:self.on_reapproval(saved,replacement,j._clock(self.clock()))
                 except Exception:pass
             raise TicketConflict('Price moved more than 2%; refresh approval')
+        product=fresh['product'];sellable=inputs['verified_sellable'];fee=inputs['fee_reserve']
+        if product=='MTF':
+            mtf=reviewed_mtf(inputs.get('mtf_evidence'),j.user,j._clock(self.clock()))
+            if mtf is None:raise TicketConflict('MTF evidence expired')
+            cap=mtf_cash_cap(mtf)
+            eligible=min(eligible,max(0,cap-original_inputs['reserved_buy_paise'])) if eligible is not None and cap is not None else None
+            deadline=min(deadline,j._clock(datetime.fromisoformat(mtf['observed_at']))+timedelta(seconds=5))
+            sellable=mtf.get('verified_mtf_sellable',{})
+            fee=product_fee(fee,product,fresh['mtf_terms'])
         self.submit(version,fresh,tick=inputs['instruments'][fresh['symbol']].tick_size,
-                    eligible_cash=eligible,sellable=inputs['verified_sellable'].get(fresh['symbol']),deadline=deadline,reprice=True,fee_reserve=inputs['fee_reserve'])
+                    eligible_cash=eligible,sellable=sellable.get(fresh['symbol']),deadline=deadline,reprice=True,fee_reserve=fee)
 
 
 def order_json(request):
@@ -542,14 +566,15 @@ def broker_error_body(data):
         str(data.get('status','')).lower() in ('failure','failed','error') or data.get('orderStatus')=='REJECTED')
 
 
-def normalize_order_report(row, trades, client_id, correlation):
+def normalize_order_report(row, trades, client_id, correlation, *, product='CNC'):
     """Normalize account-bound v2 evidence shared by lookup and daybook replay."""
     from .dhan import whole
     key=DhanOrderFixtureAdapter._key
+    if product not in ('CNC','MTF'):raise ValueError('Unsupported product')
     oid=key(row['orderId']);corr=key(correlation);side=row.get('transactionType')
     kind='LIMIT' if side=='BUY' else 'MARKET'
     if (str(row.get('dhanClientId'))!=client_id or row.get('correlationId')!=corr or
-        row.get('exchangeSegment')!='NSE_EQ' or row.get('productType')!='CNC' or
+        row.get('exchangeSegment')!='NSE_EQ' or row.get('productType')!=product or
         side not in ('BUY','SELL') or row.get('orderType')!=kind or row.get('validity')!='DAY' or
         row.get('afterMarketOrder') not in (None,False)):
         raise ValueError('Foreign or inconsistent order')
@@ -561,7 +586,7 @@ def normalize_order_report(row, trades, client_id, correlation):
     for t in trades:
         if (str(t.get('dhanClientId'))!=client_id or t.get('orderId')!=oid or
             str(t.get('securityId'))!=str(sid) or t.get('transactionType')!=side or
-            t.get('exchangeSegment')!='NSE_EQ' or t.get('productType')!='CNC' or t.get('orderType')!=kind or
+            t.get('exchangeSegment')!='NSE_EQ' or t.get('productType')!=product or t.get('orderType')!=kind or
             ('correlationId' in t and t['correlationId']!=corr)):
             raise ValueError('Foreign trade evidence')
         ref=oid+':'+key(t['exchangeOrderId'])+':'+key(t['exchangeTradeId'])
@@ -570,7 +595,9 @@ def normalize_order_report(row, trades, client_id, correlation):
         seen.add(ref)
         clean.append(dict(ref=ref,quantity=n,price_paise=paise(t['tradedPrice']),exchange_time=stamp))
     if sum(t['quantity'] for t in clean)!=filled:raise ValueError('Incomplete trade evidence')
-    return dict(client_id=client_id,correlation=corr,order_id=oid,security_id=sid,side=side,quantity=qty,filled=filled,status=status,trades=clean)
+    report=dict(client_id=client_id,correlation=corr,order_id=oid,security_id=sid,side=side,quantity=qty,filled=filled,status=status,trades=clean)
+    if product=='MTF':report['product']='MTF'
+    return report
 
 
 class DhanLiveOrderAdapter(DhanOrderFixtureAdapter):
@@ -581,9 +608,11 @@ class DhanLiveOrderAdapter(DhanOrderFixtureAdapter):
     Real mutations require a separately reviewed source release and matching
     operator authorization; this source snapshot leaves the release unset.
     """
-    def __init__(self,store,transport=None,*,fixture_release=None):
+    def __init__(self,store,transport=None,*,fixture_release=None,product='CNC'):
         import httpx
         from .dhan import credentials,routed
+        if product not in ('CNC','MTF'):raise ValueError('Unsupported product')
+        self.product=product
         self.store=store;self.user=store.db.parent.name;cfg=credentials(store)
         self.client_id=cfg['client_id'];self.token=cfg.get('access_token')
         if not isinstance(self.token,str) or not self.token:raise ValueError('Missing account token')
@@ -602,12 +631,13 @@ class DhanLiveOrderAdapter(DhanOrderFixtureAdapter):
         try:
             if route_fingerprint(self.store)!=self.route_fingerprint:return False
         except Exception:return False
+        authorize=cnc_authorization if self.product=='CNC' else mtf_authorization
         if not isinstance(self.transport,httpx.MockTransport):
             # No live transport unless the separately reviewed source release
             # AND the exact account/route-bound approval both permit it.
             from .dhan import AccountRoute
-            return isinstance(self.transport,AccountRoute) and cnc_authorization(self.store)['enabled']
-        return bool(self.fixture_release and cnc_authorization(self.store,fixture_release=self.fixture_release)['enabled'])
+            return isinstance(self.transport,AccountRoute) and authorize(self.store)['enabled']
+        return bool(self.fixture_release and authorize(self.store,fixture_release=self.fixture_release)['enabled'])
 
     def _call(self,method,path,body=None):
         import httpx
@@ -627,7 +657,7 @@ class DhanLiveOrderAdapter(DhanOrderFixtureAdapter):
         if not self._mutation_allowed():raise PermissionError('PHASE_09_HARD_LOCK')
         side=request.get('transactionType')
         if (request.get('dhanClientId')!=self.client_id or side not in ('BUY','SELL') or
-            request.get('exchangeSegment')!='NSE_EQ' or request.get('productType')!='CNC' or
+            request.get('exchangeSegment')!='NSE_EQ' or request.get('productType')!=self.product or
             request.get('orderType')!=('LIMIT' if side=='BUY' else 'MARKET') or
             request.get('validity')!='DAY' or request.get('afterMarketOrder') is not False or
             type(request.get('quantity')) is not int or request['quantity']<=0):raise ValueError('Invalid order terms')
@@ -671,7 +701,7 @@ class DhanLiveOrderAdapter(DhanOrderFixtureAdapter):
         row=rows[0];oid=self._key(row['orderId'])
         # Validate the order identity before requesting any trade details.
         if str(row.get('dhanClientId'))!=self.client_id or row.get('correlationId')!=corr:raise ValueError('Foreign order evidence')
-        report=normalize_order_report(row,self._rows(self._call('GET','/trades/'+oid)),self.client_id,corr)
+        report=normalize_order_report(row,self._rows(self._call('GET','/trades/'+oid)),self.client_id,corr,product=self.product)
         self._observed.add(oid)
         return report
 
@@ -679,7 +709,7 @@ class DhanLiveOrderAdapter(DhanOrderFixtureAdapter):
         if not self._mutation_allowed():raise PermissionError('PHASE_09_HARD_LOCK')
         oid=self._key(order_id)
         # Existing durable journal may bind a known ACK even after restart.
-        if oid not in self._observed and not any(r['order_id']==oid and r['client_id']==self.client_id and r['state'] in OPEN for r in ExecutionJournal(self.store).orders()):raise ValueError('Unbound cancellation')
+        if oid not in self._observed and not any(r['order_id']==oid and r['client_id']==self.client_id and r.get('product','CNC')==self.product and r['state'] in OPEN for r in ExecutionJournal(self.store).orders()):raise ValueError('Unbound cancellation')
         r=self._call('DELETE','/orders/'+oid)
         if r.status_code not in (200,202):raise RuntimeError('Cancellation acceptance uncertain')
         if not r.content:return True

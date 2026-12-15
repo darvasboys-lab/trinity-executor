@@ -167,7 +167,7 @@ class Operations:
             return {k:row.get(k) for k in keys}
         data=dict(signal_date=signal_date,broker_checked_at=stamp(broker_checked_at) if broker_checked_at else None,
                   connected=connected,funds=selected(funds or {},('eligible_strategy_cash_paise','eligible_broker_cash_paise','equity_paise')),
-                  holdings=[selected(r,('symbol','sector','quantity','personal_quantity','basis','bought','active_ema','action')) for r in holdings] if holdings is not None else None,
+                  holdings=[selected(r,('symbol','sector','quantity','personal_quantity','basis','bought','active_ema','action','product')) for r in holdings] if holdings is not None else None,
                   history=[selected(r,('date','type','symbol','quantity','price','fees','realized')) for r in history] if history is not None else None,
                   personal_holdings=[selected(r,('symbol','quantity')) for r in personal_holdings] if personal_holdings is not None else None,
                   reason=reason)
@@ -184,7 +184,7 @@ class Operations:
         positions=[]
         for h in snapshot['positions']:
             symbol=h['symbol'];d=decisions.get(symbol,{})
-            positions.append({**h,'personal_quantity':personal.get(symbol),'active_ema':d.get('active_ema'),'action':d.get('action')})
+            positions.append({**h,'product':'CNC','personal_quantity':personal.get(symbol),'active_ema':d.get('active_ema'),'action':d.get('action')})
         self.observe(now,signal_date=(signal_plan or {}).get('signal_date'),broker_checked_at=broker_checked_at,
                      connected=connected,funds=funds,holdings=positions,history=snapshot['transactions'],reason=reason,
                      personal_holdings=[{'symbol':s,'quantity':q} for s,q in sorted(personal.items()) if q>0] if personal_quantities is not None else None)
@@ -305,12 +305,13 @@ class Operations:
             raise ValueError('Foreign or stale ticket plan')
         user=escape(self.user.capitalize());mode=escape(plan['mode']);at=now.astimezone(IST)
         lines=[self._header(f'📋 <b>TRINITY EXECUTOR — 15:10 Ticket Preview ({user})</b>',dry_run),
-               '📊 <b>Trade Details</b>',f"Session {at.strftime('%d %b %Y')} | CNC"]
+               '📊 <b>Trade Details</b>',f"Session {at.strftime('%d %b %Y')} | {escape(str(plan.get('product','CNC')))}"]
         for t in plan['tickets']:
-            line=f"{escape(t['side'])} {escape(t['symbol'])} × {escape(str(t['quantity']))} · {self._order_type(t)} · {escape(t['state'])}"
+            line=f"{escape(t['side'])} {escape(t['symbol'])} × {escape(str(t['quantity']))} · {escape(str(t.get('product','CNC')))} · {self._order_type(t)} · {escape(t['state'])}"
             if t['side']=='BUY' and t.get('limit_price'):
                 from .tickets import paise
                 line+=' · Est. '+self._money(t['quantity']*paise(t['limit_price'])+t.get('fee_reserve_paise',0))
+            if t.get('product')=='MTF':line+=' · Provisional financing charges; cash cap, no leverage'
             lines.append(line)
         lines.append('Eligible Cash: '+self._money(plan.get('eligible_buy_cash_paise'))+' · Reserved: '+self._money(plan.get('reserved_buy_paise')))
         if not plan['tickets']:lines.append('No eligible BUY or SELL tickets today.')
@@ -319,7 +320,7 @@ class Operations:
         else:lines.append('⏸ <b>Status: Paused</b>')
         lines.append(f"⚙️ Mode: {mode} · 🕒 Preview Generated: {at.strftime('%H:%M:%S')} IST")
         lines.append('Verification only — no approval or order.' if dry_run else 'Review current version in Royal Gold. No order submitted by this message.')
-        batch=sha256(json.dumps({'mode':plan['mode'],'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','reference_cmp','order_type','state')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
+        batch=sha256(json.dumps({'mode':plan['mode'],'tickets':[{k:t.get(k) for k in ('version','side','symbol','quantity','limit_price','reference_cmp','order_type','state','product')} for t in plan['tickets']]},sort_keys=True).encode()).hexdigest()[:24]
         return self.deliver(('dry:' if dry_run else '')+'ticket:'+plan['trade_date']+':'+batch,'\n'.join(lines),now,resolve=resolve,send=send,html=True)
 
     def reapproval_message(self,old,new,now,*,resolve,send,dry_run=False):
@@ -327,7 +328,7 @@ class Operations:
             raise ValueError('Invalid reapproval evidence')
         drift=abs(Decimal(new['limit_price'])/Decimal(old['limit_price'])-1)*100
         if drift<=2:raise ValueError('Price drift within approval envelope')
-        text=self._header(f"⚠️ <b>TRINITY EXECUTOR — Re-Approval Required: {escape(new['symbol'])}</b>",dry_run)
+        text=self._header(f"⚠️ <b>TRINITY EXECUTOR — Re-Approval Required: {escape(new['symbol'])} · {escape(str(new.get('product','CNC')))}</b>",dry_run)
         text+=f"\nApproved: {escape(str(old['quantity']))} @ ₹{escape(str(old['limit_price']))}\nUpdated: {escape(str(new['quantity']))} @ ₹{escape(str(new['limit_price']))} · {drift:.2f}%\n⚠️ <b>Status: Approval Expired (&gt;2% Price Move)</b>\n⚙️ Mode: Manual Approval · 🕒 Updated At: {now.astimezone(IST).strftime('%H:%M:%S')} IST"
         return self.deliver(('dry:' if dry_run else '')+'reapprove:'+new['version'],text,now,resolve=resolve,send=send,html=True)
 
@@ -337,9 +338,10 @@ class Operations:
             return False
         status=r['state'];symbol=escape(r['symbol']);mode=escape(r['mode']);user=escape(self.user.capitalize())
         lines=[self._header(f'✅ <b>Trade Order Processed: {symbol}</b>',dry_run),'📊 <b>Trade Details</b>',
-               f"Action {escape(r['side'])} | CNC · Quantity {escape(str(r['quantity']))}",
+               f"Action {escape(r['side'])} | {escape(str(r.get('product','CNC')))} · Quantity {escape(str(r['quantity']))}",
                'Order Type: '+('MARKET' if r.get('order_type')=='MARKET' else 'LIMIT @ ₹'+escape(str(r['limit_price']))),
                'Account: '+self._mask(r.get('client_id'))]
+        if r.get('product')=='MTF':lines.append('Provisional financing charges; actual debt/interest reconciliation required.')
         if status=='ACK':lines.extend(['⏳ <b>Status: Order Submitted</b>','Awaiting Dhan execution confirmation.'])
         elif status=='REJECTED':lines.extend(['❌ <b>Status: Order Rejected</b>','Dhan did not acknowledge; no automatic retry today.'])
         elif status=='UNKNOWN':lines.extend(['⚠️ <b>Status: Submission Unconfirmed</b>','Broker response uncertain; reconciling via correlation ID.'])
@@ -347,7 +349,7 @@ class Operations:
             if r['filled']!=r['quantity'] or not execution or execution.get('filled')!=r['quantity'] or type(execution.get('trade_value_paise')) is not int:
                 return False
             value=execution['trade_value_paise'];price=Decimal(value)/Decimal(r['quantity'])/100
-            if r['side']=='SELL' and execution.get('position_closed') is True and execution.get('open_quantity')==0 and type(execution.get('gross_realized_paise')) is int and execution.get('entry_price') is not None:
+            if r['side']=='SELL' and r.get('product','CNC')=='CNC' and execution.get('position_closed') is True and execution.get('open_quantity')==0 and type(execution.get('gross_realized_paise')) is int and execution.get('entry_price') is not None:
                 lines.extend(['Entry Price: ₹'+escape(str(execution['entry_price'])),f"🏁 <b>Status: Position Closed ({escape(str(r.get('exit_reason') or 'Verified exit'))})</b>",f"Exit Filled {r['filled']}/{r['quantity']} (Open Quantity: 0)",f'Exit Price ₹{price:,.2f}', 'Exit Trade Value '+self._money(value),'Gross Realized P&amp;L '+self._signed_money(execution['gross_realized_paise'])])
             else:
                 lines.extend(['✅ <b>Status: Order Executed</b>',f"Filled: {r['filled']}/{r['quantity']}",f'Execution Price ₹{price:,.2f}','Trade Value '+self._money(value)])
@@ -362,8 +364,10 @@ class Operations:
         key=('dry:' if dry_run else '')+'order:'+r['version']+':'+status+(':closed' if status=='FILLED' and execution.get('position_closed') is True and execution.get('open_quantity')==0 else '')
         return self.deliver(key,'\n'.join(lines),now,resolve=resolve,send=send,html=True)
 
-    def order_notices(self,journal,now,*,resolve,send,dry_run=False,portfolio=None):
+    def order_notices(self,journal,now,*,resolve,send,dry_run=False,portfolio=None,product=None,authorized_products=None):
         for r in journal.orders():
+            if product is not None and r.get('product','CNC')!=product:continue
+            notice_dry=dry_run or (authorized_products is not None and r.get('product','CNC') not in authorized_products)
             if r['trade_date']!=now.astimezone(IST).date().isoformat():continue
             execution=None
             if r['state']=='FILLED':
@@ -372,15 +376,15 @@ class Operations:
                 execution={'filled':q,'trade_value_paise':v}
                 if r['side']=='SELL':
                     if portfolio is not None:execution=portfolio.closing_execution(r) or execution
-                    elif not dry_run:continue
-            self.order_message(r,now,resolve=resolve,send=send,dry_run=dry_run,execution=execution)
+                    elif not notice_dry:continue
+            self.order_message(r,now,resolve=resolve,send=send,dry_run=notice_dry,execution=execution)
 
     def incomplete_sell(self,event,now,*,resolve,send,dry_run=False):
         if event['user']!=self.user or event['remaining']<=0:
             raise ValueError('Invalid incomplete SELL event')
         symbol=escape(event['symbol']);user=escape(self.user.capitalize())
         text=self._header(f'🚨 <b>TRINITY EXECUTOR — SELL Incomplete at 15:25 Cutoff: {symbol}</b>',dry_run)
-        text+=(f"\n{user} · SELL incomplete · {escape(event['timestamp'])}\n📊 <b>Trade Details</b>\nAction SELL | CNC · Quantity {event['filled']+event['remaining']}\nFilled {event['filled']}/{event['filled']+event['remaining']} · Remaining {event['remaining']}\nOrder Ref: {escape(str(event['order_ref']))}\nOrder Status {escape(event['status'])} · Cancellation {escape(event['cancel_state'])}\n⚠️ <b>Status: Cutoff Snapshot — Manual Verification Required</b>\nCutoff snapshot: later fills may change this status. Check current broker status before any manual action. Do not overlap while cancellation is unconfirmed.")
+        text+=(f"\n{user} · SELL incomplete · {escape(event['timestamp'])}\n📊 <b>Trade Details</b>\nAction SELL | {escape(str(event.get('product','CNC')))} · Quantity {event['filled']+event['remaining']}\nFilled {event['filled']}/{event['filled']+event['remaining']} · Remaining {event['remaining']}\nOrder Ref: {escape(str(event['order_ref']))}\nOrder Status {escape(event['status'])} · Cancellation {escape(event['cancel_state'])}\n⚠️ <b>Status: Cutoff Snapshot — Manual Verification Required</b>\nCutoff snapshot: later fills may change this status. Check current broker status before any manual action. Do not overlap while cancellation is unconfirmed.")
         if 'latest_status' in event:
             text+=f"\nLatest confirmed: filled {event['latest_filled']} · {escape(event['latest_status'])} · cancellation {escape(event['latest_cancel_state'])}"
         key=('dry:' if dry_run else '')+'sell:'+sha256(str(event['order_ref']).encode()).hexdigest()
@@ -390,13 +394,13 @@ class Operations:
         if plan['user']!=self.user or plan['trade_date']!=stamp(now)[:10]:raise ValueError('Foreign or stale report')
         lines=[self._header(f"📊 <b>TRINITY EXECUTOR — 15:30 Closing Report ({escape(self.user.capitalize())})</b>",dry_run),escape(stamp(now))]
         for r in plan.get('orders',[]):
-            lines.append(f"{escape(r['side'])} {escape(r['symbol'])} · filled {r['filled']}/{r['quantity']} · {escape(r['state'])} · cancel {escape(r['cancel_state'])}")
+            lines.append(f"{escape(r['side'])} {escape(r['symbol'])} · {escape(str(r.get('product','CNC')))} · filled {r['filled']}/{r['quantity']} · {escape(r['state'])} · cancel {escape(r['cancel_state'])}")
         if not plan.get('orders'):lines.append('No recorded orders')
         a=plan.get('accounting');lines.append(f"🧾 Ledger Sync · Accounting pending: {a['pending_count']}" if a else '🧾 Ledger Sync: Not observed')
         lines.append('💰 Provisional Charges: '+(escape(', '.join(a.get('provisional_fee_symbols',[]))) if a else 'Not observed'))
         obs=self.view(now).get('observation') or {}
         lines.append('💵 Eligible Strategy Cash: '+self._money((obs.get('funds') or {}).get('eligible_strategy_cash_paise')))
-        lines.append('Active Holdings: '+(escape(', '.join(f"{h['symbol']} × {h['quantity']}" for h in obs['holdings'])) if obs.get('holdings') is not None else 'Not observed'))
+        lines.append('Active Holdings: '+(escape(', '.join(f"{h['symbol']} × {h['quantity']} ({h.get('product') or 'CNC'})" for h in obs['holdings'])) if obs.get('holdings') is not None else 'Not observed'))
         return self.deliver(('dry:' if dry_run else '')+'close:'+plan['trade_date'],'\n'.join(lines),now,resolve=resolve,send=send,html=True)
 
     def health_message(self,now,*,evidence,sessions,master_ok,resolve=None,send=None,dry_run=False):
@@ -419,7 +423,7 @@ class Operations:
         summary=dict(authentication=authentication,token_renewed=evidence.get('token_issued') is True,identity=matched,observed_egress=evidence.get('observed_egress'),route_mode=evidence.get('route_mode'),expiry_time=expiry,expiry_through_next_session=through,master_ok=bool(master_ok),readiness=readiness,recovery_id=recovery_id,recovery_pending=bool(recovery_id))
         self._record('health','health',summary,'RECORDED',now)
         title='🟢 <b>TRINITY EXECUTOR — DHAN TOKEN RECOVERY VERIFIED</b>' if recovered else '🕔 <b>TRINITY EXECUTOR — 05:00 PM DHAN HEALTH CHECK</b>'
-        lines=[self._header(title,dry_run),f"🤖 Account: <b>{escape(self.user.capitalize())}</b> | 🕒 {at.strftime('%d %b %Y, %H:%M:%S')} IST",'🔑 Dhan authentication: '+('Verified' if authentication else 'Review required'), '🔄 Token renewal: '+('AUTO-RECOVERED' if recovered else 'Verified' if summary['token_renewed'] else 'Not verified'), '💳 Dhan account identity: '+self._mask(evidence.get('client_id'))+' · '+('Verified' if matched else 'Not verified'), '🌐 Static egress IP: '+escape(str(summary['observed_egress'] or 'Not observed')), '⏳ Token expiration: '+escape(str(expiry or 'Unknown'))+' · Through next session 15:35 IST: '+('Verified' if through else 'Not verified'), '💰 Broker funds: '+(('Available trading balance ₹'+escape(str((evidence.get('funds') or {}).get('available_trading_balance','not observed')))+' (not eligible CNC cash)') if matched else 'Unknown'), '📚 Scrip master: '+('Updated' if master_ok else 'Not verified'), '⚙️ Trading mode: '+escape(self.store.settings()['mode']), '🚦 Next trading session readiness: '+('READY' if recovered else readiness), '📊 <b>Overall result: '+('RECOVERED — NO ACTION REQUIRED' if recovered else 'VERIFIED CHECKS' if ready else 'REVIEW REQUIRED')+'</b>']
+        lines=[self._header(title,dry_run),f"🤖 Account: <b>{escape(self.user.capitalize())}</b> | 🕒 {at.strftime('%d %b %Y, %H:%M:%S')} IST",'🔑 Dhan authentication: '+('Verified' if authentication else 'Review required'), '🔄 Token renewal: '+('AUTO-RECOVERED' if recovered else 'Verified' if summary['token_renewed'] else 'Not verified'), '💳 Dhan account identity: '+self._mask(evidence.get('client_id'))+' · '+('Verified' if matched else 'Not verified'), '🌐 Static egress IP: '+escape(str(summary['observed_egress'] or 'Not observed')), '⏳ Token expiration: '+escape(str(expiry or 'Unknown'))+' · Through next session 15:35 IST: '+('Verified' if through else 'Not verified'), '💰 Broker funds: '+(('Available trading balance ₹'+escape(str((evidence.get('funds') or {}).get('available_trading_balance','not observed')))+' (not eligible CNC cash)') if matched else 'Unknown'), '📚 Scrip master: '+('Updated' if master_ok else 'Not verified'), '⚙️ Trading mode: '+escape(self.store.settings()['mode'])+' · '+escape(self.store.product()), '🚦 Next trading session readiness: '+('READY' if recovered else readiness), '📊 <b>Overall result: '+('RECOVERED — NO ACTION REQUIRED' if recovered else 'VERIFIED CHECKS' if ready else 'REVIEW REQUIRED')+'</b>']
         if send is not None:
             key=('dry:' if dry_run else '')+('health:recovery:'+recovery_id if recovered else 'health:'+day)
             delivered=self.deliver(key,'\n'.join(lines),now,resolve=resolve,send=send,html=True)
@@ -428,7 +432,7 @@ class Operations:
         return summary
 
     def settings_notice(self,before,after,now):
-        changed=[f'{k}: {escape(str(before.get(k)))} → {escape(str(v))}' for k,v in after.items() if k in ('mode','capital_paise') and v!=before.get(k)]
+        changed=[f'{k}: {escape(str(before.get(k)))} → {escape(str(v))}' for k,v in after.items() if k in ('mode','capital_paise','product') and v!=before.get(k)]
         if not changed:return
         text=f'✅ <b>Settings Updated ({escape(self.user.capitalize())})</b>\nConfiguration: Verified\nChanged Settings: '+', '.join(changed)+'\n'+escape(stamp(now))
         self._record('notice:'+sha256(text.encode()).hexdigest(),'notice',{'text':text},'RECORDED',now)
@@ -785,7 +789,7 @@ def reconcile_daybook(portfolio,reader,*,trade_timezone):
             if len(matches)!=1:raise ValueError('Unavailable or ambiguous intent')
             row=matches[0];oid=row['orderId']
             if intent.get('order_id') not in (None,oid):raise ValueError('Order reference mismatch')
-            report=normalize_order_report(row,by_trade.get(oid,[]),reader.client_id,intent['correlation'])
+            report=normalize_order_report(row,by_trade.get(oid,[]),reader.client_id,intent['correlation'],product=intent.get('product','CNC'))
             if any(trade_stamp(t['exchange_time'],trade_timezone)[:10]!=intent['trade_date'] for t in report['trades']):raise ValueError('Execution session mismatch')
             portfolio.reconcile(intent['version'],report)
             if report['status'] in ('OPEN','UNKNOWN'):unresolved+=1
@@ -819,6 +823,7 @@ def authorized_cnc_job(journal, broker, job, *, clock, sessions, load_current=No
         engine.poll()
         attempted=0;blocked=0
         for t in execution_candidates(journal,clock()):
+            if t.get('product','CNC')!=broker.product:continue
             if not broker._mutation_allowed():break
             try:
                 engine.submit_current(t['version'],load_current=load_current,collect_inputs=collect_inputs);attempted+=1
@@ -828,9 +833,14 @@ def authorized_cnc_job(journal, broker, job, *, clock, sessions, load_current=No
         engine.cutoff();result={'tracked_orders':len(journal.orders())}
     else:raise ValueError('Unknown execution job')
     if send is not None:
-        try:ops.order_notices(journal,clock(),resolve=resolve,send=send,dry_run=dry)
+        try:ops.order_notices(journal,clock(),resolve=resolve,send=send,dry_run=dry,product=broker.product)
         except Exception:pass
     return result
+
+
+def job_authorizations(store):
+    from .execution import phase10_authorization, mtf_authorization
+    return {'CNC':phase10_authorization(store),'MTF':mtf_authorization(store)}
 
 
 def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None, maintain=None, resolve=None, send=None, live_runner=None):
@@ -846,14 +856,16 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
     if (root/'DRY_RUN').exists() or root.parent.name=='rehearsal':raise ValueError('Production job cannot use rehearsal runtime')
     now=clock().astimezone(IST);day=now.date().isoformat();t=now.time()
     ops=Operations(store);journal=ExecutionJournal(store)
-    outcome='FAILED';reason='Unavailable';result={'live_authorization':phase10_authorization(store)}
-    enabled=result['live_authorization']['enabled'];entered=False
+    authorizations=job_authorizations(store)
+    products={p for p,a in authorizations.items() if a['enabled']}
+    outcome='FAILED';reason='Unavailable';result={'live_authorization':authorizations[store.product()],'product_authorizations':authorizations}
+    enabled=bool(products);entered=False
     try:
         if job=='prepare':
             if day not in sessions or not time(15,10)<=t<time(15,20) or prepare is None:raise ValueError('No verified preparation window/evidence')
             view=prepare(store);result['tickets']=len(view['tickets'])
-            if send is not None:ops.ticket_message(view,clock(),resolve=resolve,send=send,dry_run=True)
-            outcome,reason='OK','Prepared private preview; live locked'
+            if send is not None:ops.ticket_message(view,clock(),resolve=resolve,send=send,dry_run=not enabled or any(t.get('product','CNC') not in products for t in view.get('tickets',[])))
+            outcome,reason='OK','Prepared private preview; live gate checked'
         elif job=='execute':
             if day not in sessions or not time(15,20)<=t<time(15,25):raise ValueError('No verified execution window')
             result['eligible_tickets']=len(execution_candidates(journal,now))
@@ -871,7 +883,7 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
             if reconcile is None or (t<time(15,30) and not any(r['trade_date']<day for r in journal.orders())):raise ValueError('No reconciliation window/evidence')
             result.update(reconcile(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') or result.get('unresolved_orders') or result.get('book_unavailable') else 'OK'
             reason='Confirmed local accounting only; no broker replay'
-            if send is not None:ops.closing_message(journal.view(clock()),clock(),resolve=resolve,send=send,dry_run=True)
+            if send is not None:ops.closing_message(journal.view(clock()),clock(),resolve=resolve,send=send,dry_run=not enabled)
         elif job=='maintenance':
             if not time(17)<=t<time(18) or maintain is None:raise ValueError('No maintenance window/evidence')
             result.update(maintain(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') or result.get('token_error') or result.get('unresolved_orders') or result.get('book_unavailable') else 'OK';reason='Read-only/token maintenance; no orders'
@@ -881,7 +893,7 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
         outcome='FAILED';reason='Verified job inputs or private operation unavailable'
     at=clock()
     if send is not None:
-        try:ops.flush_notices(at,resolve=resolve,send=send,dry_run=True);ops.order_notices(journal,at,resolve=resolve,send=send,dry_run=True)
+        try:ops.flush_notices(at,resolve=resolve,send=send,dry_run=not enabled);ops.order_notices(journal,at,resolve=resolve,send=send,dry_run=not enabled,authorized_products=products)
         except Exception:pass  # notification failure is independent of job status
     ops.heartbeat(at,at+timedelta(minutes=2),job=job,outcome=outcome)
     # Never claim zero mutations for an entered live transport path whose
@@ -950,6 +962,9 @@ def production_cli(args):
             raise ValueError('Current normalized cash/ownership evidence required')
         reader.verify_identity();eligible=cap_reviewed_cash(p.eligibility(**data['eligibility']),reader)
         if not 0<=(clock()-at).total_seconds()<=5:raise ValueError('Reviewed evidence expired during broker read')
+        mtf=data.get('mtf_evidence')
+        if isinstance(mtf,dict) and mtf.get('client_id')==data['client_id']:
+            eligible['mtf_evidence']=mtf
         return eligible
     def prepare(store):
         p=portfolio(store);data=evidence(store,required=False);master=reviewed_master()
@@ -957,13 +972,17 @@ def production_cli(args):
             eligibility=lambda user,plan,reader:eligibility_for(p,master,plan,reader,data),
             fee_reserve=cnc_fee_estimate,max_quote_age_seconds=5,trade_timezone=args.trade_timezone,clock=clock)
     def live_runner(store,job):
-        from .execution import DhanLiveOrderAdapter,ExecutionJournal,cnc_authorization
+        from .execution import DhanLiveOrderAdapter,ExecutionJournal,cnc_authorization,mtf_authorization
         from .trinity_source import load_plan
-        # Defense in depth: no adapter construction for default-locked accounts.
-        if not cnc_authorization(store)['enabled']:raise PermissionError('PHASE_09_HARD_LOCK')
-        adapter=DhanLiveOrderAdapter(store)
+        # Authorize each product independently, including exits after a preference change.
+        products=[p for p,a in job_authorizations(store).items() if a['enabled']]
+        if not products:raise PermissionError('PHASE_09_HARD_LOCK')
         if job=='cutoff':
-            return authorized_cnc_job(ExecutionJournal(store),adapter,job,clock=clock,sessions=sessions,resolve=resolve,send=send)
+            results={}
+            for product in products:
+                adapter=DhanLiveOrderAdapter(store,product=product)
+                results[product]=authorized_cnc_job(ExecutionJournal(store),adapter,job,clock=clock,sessions=sessions,resolve=resolve,send=send)
+            return {'product_results':results}
         parents={p.resolve().parent for p in args.calendar}
         if len(parents)!=1:raise ValueError('One reviewed calendar directory required')
         os.environ['TRINITY_CALENDAR_DIR']=str(parents.pop())
@@ -973,7 +992,11 @@ def production_cli(args):
             eligible=eligibility_for(p,master,plan,reader,data)
             return collect_dhan_inputs(reader,plan,master=master,eligible=eligible,fee_reserve=cnc_fee_estimate,
                          max_quote_age_seconds=5,trade_timezone=args.trade_timezone,clock=clock)
-        return authorized_cnc_job(p,adapter,job,clock=clock,sessions=sessions,load_current=lambda u,d:load_plan(args.active_app,args.accounts,u,d),collect_inputs=collect,resolve=resolve,send=send)
+        results={}
+        for product in products:
+            adapter=DhanLiveOrderAdapter(store,product=product)
+            results[product]=authorized_cnc_job(p,adapter,job,clock=clock,sessions=sessions,load_current=lambda u,d:load_plan(args.active_app,args.accounts,u,d),collect_inputs=collect,resolve=resolve,send=send)
+        return {'product_results':results}
     def reconcile(store):
         p=portfolio(store);data=evidence(store,required=False)
         if data.get('reports'):
@@ -986,7 +1009,9 @@ def production_cli(args):
                 result=p.sync_confirmed({},trade_timezone=args.trade_timezone);result['unresolved_orders']=sum(r['state'] in ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING') for r in p.orders());result['book_unavailable']=True
         else:result=p.sync_confirmed(data.get('fee_evidence',{}),trade_timezone=args.trade_timezone)
         if send is not None:
-            try:Operations(store).order_notices(p,clock(),resolve=resolve,send=send,portfolio=p,dry_run=True)
+            try:
+                products={k for k,a in job_authorizations(store).items() if a['enabled']};enabled=bool(products)
+                Operations(store).order_notices(p,clock(),resolve=resolve,send=send,portfolio=p,dry_run=not enabled,authorized_products=products)
             except Exception:pass
         return result
     def maintain(store):
@@ -1021,7 +1046,7 @@ def production_cli(args):
         for result in results:
             health=result.pop('_health',None)
             if health is not None:
-                try:Operations(AccountStore(args.root,result['user'])).health_message(clock(),evidence=health,sessions=sessions,master_ok=master_ok,resolve=resolve,send=send,dry_run=True)
+                try:Operations(AccountStore(args.root,result['user'])).health_message(clock(),evidence=health,sessions=sessions,master_ok=master_ok,resolve=resolve,send=send,dry_run=not result['live_enabled'])
                 except Exception:pass
     # Omit execution references and private details from scheduler logs.
     print(json.dumps([{k:v for k,v in r.items() if k not in ('pending','pending_evidence','_health')} for r in results],sort_keys=True))

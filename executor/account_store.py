@@ -12,6 +12,7 @@ from cryptography.fernet import Fernet
 from .paths import private_directory
 
 MODES = ('Manual Approval', 'Automatic', 'Paused')
+PRODUCTS = ('CNC', 'MTF')
 
 
 def _check_file(path):
@@ -73,6 +74,8 @@ class AccountStore:
                     conn.execute("ALTER TABLE preferences ADD COLUMN resume_mode TEXT NOT NULL DEFAULT 'Manual Approval'")
                 if 'settings_generation' not in {r[1] for r in conn.execute('PRAGMA table_info(preferences)')}:
                     conn.execute('ALTER TABLE preferences ADD COLUMN settings_generation INTEGER NOT NULL DEFAULT 0')
+                if 'product' not in {r[1] for r in conn.execute('PRAGMA table_info(preferences)')}:
+                    conn.execute("ALTER TABLE preferences ADD COLUMN product TEXT NOT NULL DEFAULT 'CNC' CHECK(product IN ('CNC','MTF'))")
                 conn.execute("INSERT OR IGNORE INTO preferences(id, mode, capital_paise) VALUES (1, 'Manual Approval', NULL)")
                 conn.execute('CREATE TABLE IF NOT EXISTS secrets (id INTEGER PRIMARY KEY CHECK(id=1), ciphertext BLOB NOT NULL)')
                 if conn.execute('SELECT 1 FROM secrets WHERE id=1').fetchone():
@@ -110,12 +113,22 @@ class AccountStore:
         finally:
             os.close(fd)
 
-    def settings(self):
+    def settings(self, *, include_product=False):
         with self._connection() as conn:
-            mode, capital = conn.execute('SELECT mode, capital_paise FROM preferences WHERE id=1').fetchone()
-        return {'mode': mode, 'capital_paise': capital}
+            mode, capital, product = conn.execute('SELECT mode, capital_paise, product FROM preferences WHERE id=1').fetchone()
+        result={'mode': mode, 'capital_paise': capital}
+        if include_product:result['product']=product
+        return result
 
-    def configure(self, *, mode=None, capital_paise=None, credentials=None):
+    def product(self):
+        return self.settings(include_product=True)['product']
+
+    def set_product(self, product):
+        if product not in PRODUCTS:raise ValueError('Invalid product preference')
+        self.configure(product=product)
+
+    def configure(self, *, mode=None, capital_paise=None, credentials=None, product=None):
+        if product is not None and product not in PRODUCTS:raise ValueError('Invalid product preference')
         if mode is not None and mode not in MODES:
             raise ValueError('Invalid trading preference')
         if capital_paise is not None and (type(capital_paise) is not int or not 0 <= capital_paise <= 2**53-1):
@@ -127,8 +140,8 @@ class AccountStore:
             ciphertext = self._cipher().encrypt(credentials)
         with self._connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
-            old_mode,old_capital=conn.execute('SELECT mode,capital_paise FROM preferences WHERE id=1').fetchone()
-            if (mode is not None and mode!=old_mode) or (capital_paise is not None and capital_paise!=old_capital):
+            old_mode,old_capital,old_product=conn.execute('SELECT mode,capital_paise,product FROM preferences WHERE id=1').fetchone()
+            if (mode is not None and mode!=old_mode) or (capital_paise is not None and capital_paise!=old_capital) or (product is not None and product!=old_product):
                 conn.execute('UPDATE preferences SET settings_generation=settings_generation+1 WHERE id=1')
             if mode == 'Paused':
                 conn.execute("UPDATE preferences SET resume_mode=CASE WHEN mode='Paused' THEN resume_mode ELSE mode END, mode='Paused' WHERE id=1")
@@ -136,6 +149,8 @@ class AccountStore:
                 conn.execute('UPDATE preferences SET mode=?, resume_mode=? WHERE id=1', (mode, mode))
             if capital_paise is not None:
                 conn.execute('UPDATE preferences SET capital_paise=? WHERE id=1', (capital_paise,))
+            if product is not None:
+                conn.execute('UPDATE preferences SET product=? WHERE id=1',(product,))
             if ciphertext is not None:
                 conn.execute('INSERT OR REPLACE INTO secrets VALUES (1, ?)', (ciphertext,))
 

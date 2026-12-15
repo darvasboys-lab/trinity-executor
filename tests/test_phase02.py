@@ -63,7 +63,7 @@ def test_denied_requests_do_not_save(env,changes,expected):
     assert not (root/'users'/'udit'/'executor.sqlite3').exists()
 
 
-@pytest.mark.parametrize('body',[{'user':'aman'},{'product':'MTF'},{'mode':'DRY_RUN'},{'capital_paise':True},{'capital_paise':-1},{'credentials':{'client_id':'test','access_token':{'secret':SECRET}}},{'credentials':{'client_id':'test'}}])
+@pytest.mark.parametrize('body',[{'user':'aman'},{'product':'MIS'},{'mode':'DRY_RUN'},{'capital_paise':True},{'capital_paise':-1},{'credentials':{'client_id':'test','access_token':{'secret':SECRET}}},{'credentials':{'client_id':'test'}}])
 def test_bad_input_not_echoed(env,body):
     _,client=env
     r=client.post(PREFIX+'/setup',headers=headers(),json=body)

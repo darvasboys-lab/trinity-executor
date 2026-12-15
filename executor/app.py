@@ -16,7 +16,7 @@ from .account_store import AccountStore
 from .auth import SessionAuth
 from .dhan import DhanError, test_connection
 from .tickets import TicketJournal, TicketConflict
-from .jobs import Operations, pairing, TelegramSender
+from .jobs import Operations, pairing, TelegramSender, job_authorizations
 
 PREFIX = '/api/trinity-executor'
 
@@ -47,7 +47,7 @@ class Setup(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     mode: Literal['Manual Approval', 'Automatic', 'Paused'] | None = None
     capital_paise: int | None = Field(default=None, ge=0, le=2**53-1)
-    product: Literal['CNC'] = 'CNC'
+    product: Literal['CNC', 'MTF'] | None = None
     credentials: Credentials | None = None
 
 
@@ -93,18 +93,18 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
             paired=None
         ops=Operations(store).view(clock(),paired)
         observation=ops['observation']
-        return {'user':user,**store.settings(),'product':'CNC','credentials_saved':store.has_credentials(),
+        return {'user':user,**store.settings(include_product=True),'credentials_saved':store.has_credentials(),
                 'broker_connected':observation['connected'] if observation else None,
-                'operations':ops,'live_enabled':False,'dry_run':dry_run}
+                'operations':ops,'live_enabled':not dry_run and job_authorizations(store)[store.product()]['enabled'],'dry_run':dry_run}
 
     def settings_notice(store,before):
         if dry_run:return
         try:
-            ops=Operations(store);ops.settings_notice(before,store.settings(),clock())
+            ops=Operations(store);ops.settings_notice(before,store.settings(include_product=True),clock())
             # Operator opt-in only; no external notification in a default or
             # verification app. A delivery failure never rolls back settings.
             if auth_dir and os.environ.get('TRINITY_EXECUTOR_SEND_PRIVATE')=='1':
-                ops.flush_notices(clock(),resolve=lambda user:pairing(auth_dir,user),send=TelegramSender(os.environ.get('TRINITY_TELEGRAM_TOKEN','')),dry_run=True)
+                ops.flush_notices(clock(),resolve=lambda user:pairing(auth_dir,user),send=TelegramSender(os.environ.get('TRINITY_TELEGRAM_TOKEN','')),dry_run=not any(a['enabled'] for a in job_authorizations(store).values()))
         except Exception:pass
 
     @app.get('/healthz')
@@ -122,14 +122,14 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
         if dry_run: raise HTTPException(409, 'Verification-only account')
         try:
             with store.credential_lock():
-                before=store.settings()
+                before=store.settings(include_product=True)
                 payload=None
                 if body.credentials:
                     payload=body.credentials.payload()
                     previous=json.loads(store.load_credentials() or b'{}')
                     if previous.get('client_id')==payload.get('client_id'):
                         payload.update({k:previous[k] for k in ('proxy_username','proxy_password') if k in previous})
-                store.configure(mode=body.mode, capital_paise=body.capital_paise,
+                store.configure(mode=body.mode, capital_paise=body.capital_paise, product=body.product,
                                 credentials=json.dumps(payload).encode() if payload else None)
                 if payload:
                     Operations(store).connection(clock(),connected=None,evidence={'reason':'Credentials updated; verify connection'},generation=TicketJournal(store).context()['settings_generation'])
@@ -141,7 +141,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
     @app.post(PREFIX + '/pause')
     def pause(request: Request, body: Pause):
         user, store = account(request, True)
-        before=store.settings();store.set_pause(body.paused)
+        before=store.settings(include_product=True);store.set_pause(body.paused)
         settings_notice(store,before)
         return status(user, store)
 

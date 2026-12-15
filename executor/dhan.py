@@ -514,7 +514,7 @@ def external_commitments(rows, known, instruments, sectors, fee_reserve):
             if (str(row.get('dhanClientId'))!=old['client_id'] or corr!=old['correlation'] or
                 old.get('order_id') not in (None,oid) or str(row.get('securityId'))!=str(old['security_id']) or
                 row.get('transactionType')!=old['side'] or whole(row.get('quantity'))!=old['quantity'] or
-                row.get('productType')!='CNC' or row.get('exchangeSegment')!='NSE_EQ' or row.get('validity')!='DAY' or
+                row.get('productType')!=old.get('product','CNC') or row.get('exchangeSegment')!='NSE_EQ' or row.get('validity')!='DAY' or
                 row.get('orderType')!=old.get('order_type','LIMIT')):
                 raise ValueError('Broker order conflicts with journal')
             if old['state'] in ('FILLED','CANCELLED','EXPIRED','REJECTED') and (status not in BROKER_TERMINAL or filled!=old['filled']):

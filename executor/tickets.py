@@ -59,6 +59,7 @@ def verified_price(instrument, quote, now, max_age_seconds):
 def ticket_version(ticket):
     terms={k:ticket[k] for k in ('user','strategy','signal_date','trade_date','symbol','sector',
            'security_id','side','product','quantity','limit_price','fee_reserve_paise','order_type','reference_cmp')}
+    if ticket['product']=='MTF':terms['mtf_terms']=ticket.get('mtf_terms')
     return sha256(json.dumps(terms,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
 
@@ -74,9 +75,54 @@ def affordable(budget, limit, fee):
     return lo
 
 
+def reviewed_mtf(evidence, user, now):
+    """Trust only current normalized account-bound evidence from the operator.
+
+    No inference from a CNC master flag, buying power, collateral or leverage.
+    The broker-specific financing/pledge terms must be independently reviewed.
+    """
+    try:
+        if (not isinstance(evidence,dict) or evidence.get('verified') is not True
+                or evidence.get('user')!=user or evidence.get('trade_date')!=now.date().isoformat()):return None
+        at=datetime.fromisoformat(evidence['observed_at'])
+        if not aware(at) or not 0<=(now-at).total_seconds()<=5:return None
+        return evidence
+    except (KeyError,TypeError,ValueError):return None
+
+
+def mtf_scrip(evidence, instrument, *, buying=True):
+    """Return explicit per-scrip financing evidence; unknown is not eligible."""
+    try:
+        row=evidence['scrips'][instrument.symbol]
+        if ((buying and row.get('eligible') is not True) or type(row.get('security_id')) is not int
+                or row['security_id']!=instrument.security_id):return None
+        margin=amount(row['margin_bps']);interest=amount(row['financing_reserve_bps']);fixed=amount(row['charges_reserve_paise'])
+        if not 0<margin<=10000 or not 0<interest<=10000:return None
+        return dict(margin_bps=margin,financing_reserve_bps=interest,charges_reserve_paise=fixed)
+    except (KeyError,TypeError,ValueError,AttributeError):return None
+
+
+def mtf_cash_cap(evidence):
+    """Own unpledged cash only: reserve full notional, not levered buying power."""
+    try:
+        if evidence.get('pledge_verified') is not True or evidence.get('collateral_excluded') is not True:return None
+        return min(amount(evidence['eligible_mtf_cash_paise']),amount(evidence['unpledged_cash_paise']))
+    except (KeyError,TypeError,ValueError,AttributeError):return None
+
+
+def product_fee(fee, product, terms=None):
+    if product=='CNC':return fee
+    if product!='MTF' or terms is None:raise ValueError('Verified MTF financing charges required')
+    def reserve(side,sid,q,p):
+        # Full-notional financing reserve; no claim this is the final interest.
+        return amount(fee(side,sid,q,p))+(q*p*terms['financing_reserve_bps']+9999)//10000+terms['charges_reserve_paise']
+    return reserve
+
+
 def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age_seconds,
                     eligible_strategy_cash_paise, eligible_broker_cash_paise,
-                    reserved_buy_paise, open_buys, open_sells, verified_sellable, fee_reserve):
+                    reserved_buy_paise, open_buys, open_sells, verified_sellable, fee_reserve,
+                    product='CNC', mtf_evidence=None):
     """Consume a trusted Phase 04 plan and separately verified per-account inputs.
 
     Cash inputs are eligible CNC cash BEFORE the supplied open-order reservations;
@@ -86,7 +132,7 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
     blocked shares and unavailable delivery quantities. These inputs must later
     come from the actual broker/ownership journal, not a browser request.
     """
-    if user not in ('udit','aman') or mode not in ('Manual Approval','Automatic','Paused'):
+    if user not in ('udit','aman') or mode not in ('Manual Approval','Automatic','Paused') or product not in ('CNC','MTF'):
         raise ValueError('Invalid account or mode')
     if not aware(now) or type(max_quote_age_seconds) is not int or max_quote_age_seconds<=0:
         raise ValueError('Explicit clock and quote age required')
@@ -110,15 +156,24 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
     available=None
     if eligible_strategy_cash_paise is not None and eligible_broker_cash_paise is not None:
         available=max(0,min(cash,amount(eligible_strategy_cash_paise),amount(eligible_broker_cash_paise))-reserved)
+    mtf=reviewed_mtf(mtf_evidence,user,now)
+    if product=='MTF':
+        cap=mtf_cash_cap(mtf)
+        available=min(available,max(0,cap-reserved)) if available is not None and cap is not None else None
+    if any(h.get('product')=='MTF' for h in held):
+        # Gross MTF exposure is not actual net equity until financing is reconciled.
+        available=None;equity=None
     initial_available=available
 
-    def make(item,side,quantity,limit,fee):
+    def make(item,side,quantity,limit,fee,kind='CNC',financing=None):
         result=dict(user=user,strategy=STRATEGY,signal_date=plan['signal_date'],trade_date=plan['trade_date'],
                     symbol=item['symbol'],sector=item['sector'],security_id=instruments[item['symbol']].security_id,
-                    side=side,product='CNC',quantity=quantity,limit_price=limit,fee_reserve_paise=fee,
+                    side=side,product=kind,quantity=quantity,limit_price=limit,fee_reserve_paise=fee,
                     order_type='LIMIT' if side=='BUY' else 'MARKET',reference_cmp=format(prices[item['symbol']],'f'),
                     exit_reason=item.get('reason') if side=='SELL' else None,
                     mode=mode,ledger_revision=plan['ledger_revision'])
+        if kind=='MTF':
+            result.update(mtf_terms=financing,financing_notice='Provisional MTF charges/interest; financing-aware ledger reconciliation required')
         return {**result,'version':ticket_version(result)}
 
     def limit_for(s,side):
@@ -141,14 +196,26 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
             if s in open_sells:
                 reasons[s]='Outstanding SELL still committed'
                 continue
-            if s not in prices or s not in verified_sellable:
+            kind=h.get('product','CNC')
+            if kind not in ('CNC','MTF'):continue
+            if kind=='MTF':
+                # Never reinterpret CNC delivery as MTF inventory.
+                terms=mtf_scrip(mtf,instruments[s],buying=False) if s in instruments else None
+                sellable=(mtf or {}).get('verified_mtf_sellable',{})
+                if ((mtf or {}).get('mtf_delivery_verified') is not True or (mtf or {}).get('pledge_verified') is not True
+                        or terms is None or not isinstance(sellable,dict)):
+                    reasons[s]='Verified MTF ownership, pledge or fee evidence unavailable';continue
+                reserve=product_fee(fee_reserve,kind,terms)
+            else:
+                terms=None;sellable=verified_sellable;reserve=fee_reserve
+            if s not in prices or s not in sellable:
                 reasons[s]='Verified sellable ownership or quote unavailable'
                 continue
-            q=min(amount(h['quantity']),amount(verified_sellable[s]))
+            q=min(amount(h['quantity']),amount(sellable[s]))
             if q==0:
                 reasons[s]='No eligible strategy shares'
                 continue
-            tickets.append(make(h,'SELL',q,None,amount(fee_reserve('SELL',instruments[s].security_id,q,paise(prices[s])))))
+            tickets.append(make(h,'SELL',q,None,amount(reserve('SELL',instruments[s].security_id,q,paise(prices[s]))),kind,terms))
         slots=max(0,amount(plan['vacancies'])-sum(s not in symbols for s in open_buys))
         sectors.update(sector.casefold() for sector in open_buys.values())
         symbols.update(open_buys)
@@ -166,15 +233,19 @@ def prepare_tickets(plan, *, user, now, mode, instruments, quotes, max_quote_age
             except (ValueError,InvalidOperation):
                 reasons[s]='Invalid upper circuit or limit evidence';continue
             p=paise(limit);sid=instruments[s].security_id
+            terms=mtf_scrip(mtf,instruments[s]) if product=='MTF' else None
+            if product=='MTF' and terms is None:
+                reasons[s]='Verified MTF scrip eligibility or financing margin unavailable';continue
+            reserve=product_fee(fee_reserve,product,terms)
             budget=min(equity//denominator,available)
-            q=affordable(budget,p,lambda n:fee_reserve('BUY',sid,n,p))
+            q=affordable(budget,p,lambda n:reserve('BUY',sid,n,p))
             if not q:
                 reasons[s]='Insufficient eligible cash after fees/reservations'
                 continue
-            fee=amount(fee_reserve('BUY',sid,q,p));cost=q*p+fee
+            fee=amount(reserve('BUY',sid,q,p));cost=q*p+fee
             if cost>budget:
                 raise ValueError('Fee estimate exceeds budget')
-            tickets.append(make(c,'BUY',q,limit,fee));available-=cost;slots-=1
+            tickets.append(make(c,'BUY',q,limit,fee,product,terms));available-=cost;slots-=1
             symbols.add(s);sectors.add(sector)
     else:
         reasons['account']='Paused; no new tickets'
@@ -210,10 +281,16 @@ class TicketJournal:
                 reserved_paise INTEGER NOT NULL CHECK(reserved_paise>=0),
                 state TEXT NOT NULL, approved_at TEXT,
                 PRIMARY KEY(user,session_date,side,symbol))''')
+            if 'product' not in {r[1] for r in db.execute('PRAGMA table_info(order_intents)')}:
+                db.execute("ALTER TABLE order_intents ADD COLUMN product TEXT NOT NULL DEFAULT 'CNC' CHECK(product IN ('CNC','MTF'))")
 
     @staticmethod
     def _settings(db):
         return db.execute('SELECT mode, settings_generation FROM preferences WHERE id=1').fetchone()
+
+    @staticmethod
+    def _product(db):
+        return db.execute('SELECT product FROM preferences WHERE id=1').fetchone()[0]
 
     def context(self):
         with self.store._connection() as db:
@@ -235,16 +312,18 @@ class TicketJournal:
         session = now.date().isoformat()
         saved = db.execute('SELECT observed_at,settings_generation,body FROM daily_plans WHERE user=? AND session_date=?',
                            (self.user,session)).fetchone()
-        base = {'user':self.user,'trade_date':session,'mode':mode,'preview_only':True,
+        base = {'user':self.user,'trade_date':session,'mode':mode,'product':self._product(db),'preview_only':True,
                 'tickets':[], 'reserved_buy_paise':0, 'actionable':False}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='broker_orders'").fetchone():
-            base['orders']=[dict(version=v,symbol=json.loads(raw)['symbol'],side=json.loads(raw)['side'],quantity=json.loads(raw)['quantity'],state=state,order_ref=oid or corr,filled=n,cancel_state=cs,alert_sent=bool(a),alert_error=bool(e),reason=r,order_type=json.loads(raw).get('order_type','LIMIT'),limit_price=json.loads(raw).get('limit_price'),reference_cmp=json.loads(raw).get('reference_cmp')) for v,raw,state,oid,corr,n,cs,a,e,r in db.execute("SELECT i.version,i.body,i.state,b.order_id,b.correlation,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND (i.session_date=? OR i.state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING'))",(self.user,session))]
+            base['orders']=[dict(version=v,symbol=json.loads(raw)['symbol'],side=json.loads(raw)['side'],quantity=json.loads(raw)['quantity'],state=state,order_ref=oid or corr,filled=n,cancel_state=cs,alert_sent=bool(a),alert_error=bool(e),reason=r,product=json.loads(raw).get('product','CNC'),order_type=json.loads(raw).get('order_type','LIMIT'),limit_price=json.loads(raw).get('limit_price'),reference_cmp=json.loads(raw).get('reference_cmp')) for v,raw,state,oid,corr,n,cs,a,e,r in db.execute("SELECT i.version,i.body,i.state,b.order_id,b.correlation,b.filled,b.cancel_state,b.alert_sent,b.alert_error,b.reason FROM order_intents i JOIN broker_orders b ON i.version=b.version WHERE i.user=? AND (i.session_date=? OR i.state IN ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING'))",(self.user,session))]
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owned_lots'").fetchone():
             allocations=db.execute("SELECT kind,event,fee_final,synced FROM owned_lots WHERE user=? AND kind NOT IN ('PERSONAL','IMPORT_MANIFEST')",(self.user,)).fetchall()
             unallocated=db.execute('SELECT COUNT(*) FROM fills f LEFT JOIN owned_lots l ON f.user=l.user AND f.trade_ref=l.trade_ref WHERE f.user=? AND l.trade_ref IS NULL',(self.user,)).fetchone()[0]
             base['accounting']={'pending_count':unallocated+sum(not r[3] for r in allocations),
                                 'provisional_fee_symbols':sorted({json.loads(r[1])['symbol'] for r in allocations if not r[2]}),
                                 'import_confirmed':bool(db.execute("SELECT 1 FROM owned_lots WHERE user=? AND kind='IMPORT_MANIFEST'",(self.user,)).fetchone()) and all(r[3] for r in allocations if r[0]=='IMPORT')}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owned_lots'").fetchone() and 'product' in {r[1] for r in db.execute('PRAGMA table_info(owned_lots)')}:
+            base['mtf_pending']=[dict(symbol=e['symbol'],side=e['type'].upper(),quantity=e['quantity'],product='MTF',fee_final=bool(final)) for raw,final in db.execute("SELECT event,fee_final FROM owned_lots WHERE user=? AND product='MTF'",(self.user,)) for e in [json.loads(raw)]]
         if not saved:
             return {**base,'reason':'No current ticket plan'}
         stamp, old_generation, body = saved
@@ -278,6 +357,9 @@ class TicketJournal:
         remain until Phase 07 confirms accounting. Never replace a claimed row.
         """
         session=plan['trade_date'];inputs=dict(inputs);plan=dict(plan)
+        product=self._product(db)
+        if 'product' in inputs and inputs['product']!=product:raise TicketConflict('Product preference changed')
+        inputs['product']=product
         open_buys=dict(inputs['open_buys']);open_sells=set(inputs['open_sells'])
         reserved=amount(inputs['reserved_buy_paise']);excluded=set()
         for day,raw,state,cost in db.execute("SELECT session_date,body,state,reserved_paise FROM order_intents WHERE user=? AND state NOT IN ('PREVIEW','APPROVED','WITHDRAWN')",(self.user,)):
@@ -356,7 +438,7 @@ class TicketJournal:
                     drift=abs(Decimal(ticket['limit_price'])/Decimal(original['limit_price'])-1) if side=='BUY' and original.get('order_type')=='LIMIT' else Decimal(0)
                     proposed=ticket['quantity']*paise(ticket['limit_price'])+ticket['fee_reserve_paise'] if side=='BUY' else 0
                     original_cost=original['quantity']*paise(original['limit_price'])+original['fee_reserve_paise'] if side=='BUY' else 0
-                    if drift<=Decimal('0.02') and original_cost-proposed<=slack and all(ticket.get(k)==original.get(k) for k in fixed):
+                    if drift<=Decimal('0.02') and original_cost-proposed<=slack and all(ticket.get(k)==original.get(k) for k in (*fixed,'mtf_terms')):
                         slack-=original_cost-proposed
                         ticket=original;terms=original['terms_version']
                 same=prev and prev[2]==generation and prev[3]==ticket and prev[4] in ('PREVIEW','APPROVED')
@@ -364,12 +446,12 @@ class TicketJournal:
                 version=prev[1] if same else sha256(f'{terms}:{generation}:{seq}'.encode()).hexdigest()
                 state,approved=(prev[4],prev[5]) if same else ('PREVIEW',None)
                 cost=ticket['quantity']*paise(ticket['limit_price'])+ticket['fee_reserve_paise'] if side=='BUY' else 0
-                db.execute('''INSERT INTO order_intents VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                db.execute('''INSERT INTO order_intents(user,session_date,side,symbol,sequence,version,settings_generation,body,reserved_paise,state,approved_at,product) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(user,session_date,side,symbol) DO UPDATE SET sequence=excluded.sequence,
                     version=excluded.version,settings_generation=excluded.settings_generation,body=excluded.body,
-                    reserved_paise=excluded.reserved_paise,state=excluded.state,approved_at=excluded.approved_at
+                    reserved_paise=excluded.reserved_paise,state=excluded.state,approved_at=excluded.approved_at,product=excluded.product
                     WHERE order_intents.state IN ('PREVIEW','APPROVED','WITHDRAWN')''',
-                    (self.user,session,side,symbol,seq,version,generation,json.dumps(ticket,sort_keys=True),cost,state,approved))
+                    (self.user,session,side,symbol,seq,version,generation,json.dumps(ticket,sort_keys=True),cost,state,approved,ticket['product']))
             if result['remaining_buy_cash_paise'] is not None:result['remaining_buy_cash_paise']=slack
             db.execute('''INSERT INTO daily_plans VALUES (?,?,?,?,?,?) ON CONFLICT(user,session_date)
                 DO UPDATE SET observed_at=excluded.observed_at,settings_generation=excluded.settings_generation,

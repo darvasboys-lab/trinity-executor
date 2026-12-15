@@ -11,7 +11,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from .execution import ExecutionJournal
-from .tickets import paise, amount
+from .tickets import paise, amount, product_fee
 
 IST = ZoneInfo('Asia/Kolkata')
 
@@ -137,28 +137,32 @@ class PortfolioJournal(ExecutionJournal):
                 fee_final INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0,
                 import_digest TEXT, purchase_close TEXT, execution_time TEXT,
                 PRIMARY KEY(user,trade_ref))''')
+            if 'product' not in {r[1] for r in db.execute('PRAGMA table_info(owned_lots)')}:
+                db.execute("ALTER TABLE owned_lots ADD COLUMN product TEXT NOT NULL DEFAULT 'CNC' CHECK(product IN ('CNC','MTF'))")
 
     def _stage(self, db, ref, event, *, kind, version=None, existing_id=None,
-               final=True, digest=None, purchase_close=None, execution_time=None):
+               final=True, digest=None, purchase_close=None, execution_time=None, product='CNC'):
+        if product not in ('CNC','MTF') or (product=='MTF' and (kind!='ORDER' or existing_id is not None)):
+            raise AccountingPending('Unsupported MTF allocation')
         if type(final) is not bool:
             raise ValueError('Charge evidence must be explicit')
         body = canonical(event)
-        row = db.execute('SELECT kind,source_version,event,ledger_id,fee_final,import_digest,purchase_close,execution_time FROM owned_lots WHERE user=? AND trade_ref=?',
+        row = db.execute('SELECT kind,source_version,event,ledger_id,fee_final,import_digest,purchase_close,execution_time,product FROM owned_lots WHERE user=? AND trade_ref=?',
                          (self.user,ref)).fetchone()
         if row:
             old = json.loads(row[2])
             # An exact repeat is idempotent even after the ledger ID is assigned.
             same_terms = {k:v for k,v in old.items() if k!='fees'} == {k:v for k,v in event.items() if k!='fees'}
             stale_estimate = bool(row[4]) and not final and same_terms
-            if ((row[0],row[1],row[5],row[6],row[7]) != (kind,version,digest,purchase_close,execution_time)
+            if ((row[0],row[1],row[5],row[6],row[7],row[8]) != (kind,version,digest,purchase_close,execution_time,product)
                     or ((old != event or bool(row[4]) != final) and not stale_estimate)
                     or (existing_id and existing_id != row[3])):
                 raise AccountingPending('Conflicting execution evidence; review existing allocation')
             return
         if existing_id and db.execute('SELECT 1 FROM owned_lots WHERE user=? AND ledger_id=?',(self.user,existing_id)).fetchone():
             raise AccountingPending('Ledger event already allocated')
-        db.execute('INSERT INTO owned_lots VALUES (?,?,?,?,?,?,?,0,?,?,?)',
-                   (self.user,ref,kind,version,body,existing_id,int(final),digest,purchase_close,execution_time))
+        db.execute('INSERT INTO owned_lots(user,trade_ref,kind,source_version,event,ledger_id,fee_final,synced,import_digest,purchase_close,execution_time,product) VALUES (?,?,?,?,?,?,?,0,?,?,?,?)',
+                   (self.user,ref,kind,version,body,existing_id,int(final),digest,purchase_close,execution_time,product))
 
     def stage_fill(self, ref, *, fees, fee_final, trade_timezone):
         """Only a verified fill already persisted by Phase 06 can be allocated."""
@@ -176,7 +180,7 @@ class PortfolioJournal(ExecutionJournal):
             event = normalize_event(ref=ref,side=ticket['side'],symbol=ticket['symbol'],
                 quantity=fill['quantity'],price_paise=fill['price_paise'],fees=fees,date=date,
                 sector=ticket['sector'],signal_date=ticket['signal_date'])
-            self._stage(db,ref,event,kind='ORDER',version=row[2],final=fee_final,execution_time=stamp)
+            self._stage(db,ref,event,kind='ORDER',version=row[2],final=fee_final,execution_time=stamp,product=ticket.get('product','CNC'))
 
     def import_verified(self, trades, *, client_id, broker_total, instruments, is_session, personal_lots=(), verified_empty=False):
         """Stage one explicit, account-verified launch manifest, then sync locally.
@@ -258,7 +262,7 @@ class PortfolioJournal(ExecutionJournal):
             if not row:
                 raise AccountingPending('Outstanding strategy exit unavailable')
             ticket,state,filled,cid=json.loads(row[0]),row[1],row[2],row[3]
-            if state not in ('CANCELLED','EXPIRED','REJECTED') or cid!=client_id or ticket['side']!='SELL' or item['symbol']!=ticket['symbol'] or item.get('security_id')!=ticket['security_id'] or date<ticket['trade_date']:
+            if state not in ('CANCELLED','EXPIRED','REJECTED') or cid!=client_id or ticket.get('product','CNC')!='CNC' or ticket['side']!='SELL' or item['symbol']!=ticket['symbol'] or item.get('security_id')!=ticket['security_id'] or date<ticket['trade_date']:
                 raise AccountingPending('Manual completion must match confirmed terminal strategy exit')
             event=normalize_event(ref=ref,side='SELL',symbol=item['symbol'],quantity=item['quantity'],price_paise=item['price_paise'],fees=item['fees'],date=date)
             if db.execute('SELECT 1 FROM fills WHERE user=? AND trade_ref=?',(self.user,ref)).fetchone():
@@ -284,8 +288,8 @@ class PortfolioJournal(ExecutionJournal):
             raise AccountingPending('Effective ledger event unavailable')
         with self.store._connection() as db:
             db.execute('BEGIN IMMEDIATE')
-            row=db.execute('SELECT event,synced,ledger_id,kind FROM owned_lots WHERE user=? AND trade_ref=?',(self.user,ref)).fetchone()
-            if not row or row[1] or row[3] not in ('IMPORT','MANUAL','ORDER') or row[2] not in (None,event_id):
+            row=db.execute('SELECT event,synced,ledger_id,kind,product FROM owned_lots WHERE user=? AND trade_ref=?',(self.user,ref)).fetchone()
+            if not row or row[4]!='CNC' or row[1] or row[3] not in ('IMPORT','MANUAL','ORDER') or row[2] not in (None,event_id):
                 raise AccountingPending('Pending allocation is not eligible for explicit linking')
             event=json.loads(row[0])
             if any(current.get(k)!=v for k,v in event.items() if k not in ('reference','fees')):
@@ -335,11 +339,12 @@ class PortfolioJournal(ExecutionJournal):
         """Bounded local-only retry, including uncertain commit and revision conflict."""
         for _ in range(attempts):
             with self.store._connection() as db:
-                row=db.execute('SELECT event,ledger_id,synced,kind,fee_final FROM owned_lots WHERE user=? AND trade_ref=?',(self.user,ref)).fetchone()
-                others=db.execute("SELECT ledger_id,event,synced FROM owned_lots WHERE user=? AND trade_ref!=? AND kind NOT IN ('PERSONAL','IMPORT_MANIFEST')",(self.user,ref)).fetchall()
+                row=db.execute('SELECT event,ledger_id,synced,kind,fee_final,product FROM owned_lots WHERE user=? AND trade_ref=?',(self.user,ref)).fetchone()
+                others=db.execute("SELECT ledger_id,event,synced FROM owned_lots WHERE user=? AND trade_ref!=? AND product='CNC' AND kind NOT IN ('PERSONAL','IMPORT_MANIFEST')",(self.user,ref)).fetchall()
             if not row:raise AccountingPending('Unknown allocated execution')
             if row[2] or row[3] in ('PERSONAL','IMPORT_MANIFEST'):return True
-            raw,ledger_id,_,_,fee_final=row; event=json.loads(raw)
+            if row[5]!='CNC':raise AccountingPending('MTF financing-aware ledger reconciliation required')
+            raw,ledger_id,_,_,fee_final,_=row; event=json.loads(raw)
             others=[(i,json.loads(e),synced) for i,e,synced in others]
             other_ids={i for i,_,_ in others if i};other_refs={e['reference'].upper() for _,e,_ in others}
             snapshot=self.ledger.snapshot()
@@ -391,7 +396,8 @@ class PortfolioJournal(ExecutionJournal):
                 if evidence is None:
                     if final is not None:continue
                     fill,ticket=json.loads(raw),json.loads(ticket_raw)
-                    evidence={'fees':cnc_fee_estimate(ticket['side'],ticket['security_id'],fill['quantity'],fill['price_paise']),'final':False}
+                    estimate=product_fee(cnc_fee_estimate,ticket.get('product','CNC'),ticket.get('mtf_terms'))
+                    evidence={'fees':estimate(ticket['side'],ticket['security_id'],fill['quantity'],fill['price_paise']),'final':False}
                 if type(evidence['final']) is not bool:
                     raise ValueError('Explicit fee evidence required')
                 if final is None:
@@ -425,7 +431,7 @@ class PortfolioJournal(ExecutionJournal):
 
     def ownership(self, snapshot=None):
         with self.store._connection() as db:
-            rows=db.execute('SELECT kind,event,synced,fee_final,ledger_id FROM owned_lots WHERE user=?',(self.user,)).fetchall()
+            rows=db.execute("SELECT kind,event,synced,fee_final,ledger_id FROM owned_lots WHERE user=? AND product='CNC'",(self.user,)).fetchall()
             pending=db.execute('''SELECT DISTINCT i.symbol FROM fills f JOIN order_intents i ON f.version=i.version AND f.user=i.user LEFT JOIN owned_lots l ON f.user=l.user AND f.trade_ref=l.trade_ref WHERE f.user=? AND (l.synced IS NULL OR l.synced=0)''',(self.user,)).fetchall()
         owned={};personal={};unready={s for (s,) in pending};provisional=set()
         effective={r['id']:r for r in snapshot['transactions']} if snapshot is not None else None
@@ -446,13 +452,23 @@ class PortfolioJournal(ExecutionJournal):
             unready.update(s for s in set(owned)|set(actual) if owned.get(s,0)!=actual.get(s,0))
         return {'owned':owned,'personal_imported':personal,'pending_symbols':sorted(unready),'provisional_fee_symbols':sorted(provisional)}
 
+    def mtf_pending(self):
+        """Confirmed MTF fills, not CNC ledger holdings or financing balances."""
+        with self.store._connection() as db:
+            rows=db.execute("SELECT event,fee_final FROM owned_lots WHERE user=? AND product='MTF'",(self.user,)).fetchall()
+        result=[]
+        for raw,final in rows:
+            event=json.loads(raw)
+            result.append(dict(symbol=event['symbol'],quantity=event['quantity'],side=event['type'].upper(),product='MTF',fees=event['fees'],fee_final=bool(final)))
+        return result
+
     def closing_execution(self, order):
         """Prove actual closure from linked, synced executions and effective ledger events.
 
         Gross basis excludes fees and follows the ledger's proportional quantity
         convention. No claim of closure for an unallocated or partially sold lot.
         """
-        if order['user']!=self.user or order['side']!='SELL' or order['state']!='FILLED':return None
+        if order['user']!=self.user or order.get('product','CNC')!='CNC' or order['side']!='SELL' or order['state']!='FILLED':return None
         snap=self.ledger.snapshot();symbol=order['symbol']
         if any(h['symbol']==symbol for h in snap['positions']):return None
         with self.store._connection() as db:
@@ -497,8 +513,13 @@ class PortfolioJournal(ExecutionJournal):
         reconciled=not own['pending_symbols'] and all(own['owned'].get(p['symbol'],0)==p['quantity'] for p in snap['positions'])
         with self.store._connection() as db:
             imported=bool(db.execute("SELECT 1 FROM owned_lots WHERE user=? AND kind='IMPORT_MANIFEST'",(self.user,)).fetchone())
-            provisional=[json.loads(raw) for (raw,) in db.execute("SELECT event FROM owned_lots WHERE user=? AND fee_final=0 AND kind NOT IN ('PERSONAL','IMPORT_MANIFEST')",(self.user,))]
+            provisional=[json.loads(raw) for (raw,) in db.execute("SELECT event FROM owned_lots WHERE user=? AND product='CNC' AND fee_final=0 AND kind NOT IN ('PERSONAL','IMPORT_MANIFEST')",(self.user,))]
         uncertain=uncertain_closed_sign(snap,provisional)
+        # The existing actual ledger cannot represent financing debt. Do not
+        # recycle its apparent free cash after a confirmed MTF execution.
+        with self.store._connection() as db:
+            mtf_unreconciled=bool(db.execute("SELECT 1 FROM fills f JOIN order_intents i ON f.user=i.user AND f.version=i.version WHERE f.user=? AND i.product='MTF' LIMIT 1",(self.user,)).fetchone())
+        reconciled=reconciled and not mtf_unreconciled
         return dict(eligible_strategy_cash_paise=None if uncertain or not reconciled or not imported or strategy_cash is None else amount(strategy_cash),
                     eligible_broker_cash_paise=None if broker_cash is None else amount(broker_cash),
                     reserved_buy_paise=amount(external_reserved),open_buys=dict(open_buys or {}),
