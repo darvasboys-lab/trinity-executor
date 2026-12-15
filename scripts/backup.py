@@ -57,8 +57,9 @@ def files_for(root, accounts):
     return paths
 
 
-def backup(root, dest, key, *, accounts=None, quiesced=False):
-    if quiesced is not True:raise ValueError('Quiesce all writers first')
+def backup(root, dest, key, *, accounts=None, quiesced=False, online=False):
+    if quiesced is not True and online is not True:raise ValueError('Quiesce all writers first')
+    if quiesced and online:raise ValueError('Choose explicit snapshot consistency')
     root=Path(root).absolute();dest=Path(dest).absolute();key=key_bytes(key,root)
     accounts=Path(accounts).absolute() if accounts else None
     if accounts and root.resolve()==accounts.resolve():raise ValueError('Separate ledger required')
@@ -68,7 +69,7 @@ def backup(root, dest, key, *, accounts=None, quiesced=False):
     for name,path in files_for(root,accounts).items():
         raw=sqlite_bytes(path) if name.endswith('.sqlite3') else path.read_bytes()
         records[name]={'sha256':sha256(raw).hexdigest(),'body':base64.b64encode(raw).decode()}
-    data=json.dumps({'version':1,'files':records},sort_keys=True).encode();nonce=os.urandom(12)
+    data=json.dumps({'version':1,'files':records,'consistency':'PER_DATABASE_ONLINE' if online else 'OPERATOR_QUIESCED'},sort_keys=True).encode();nonce=os.urandom(12)
     encrypted=nonce+AESGCM(key).encrypt(nonce,data,AAD)
     # No overwrite; publish a complete encrypted file atomically.
     fd,name=tempfile.mkstemp(dir=dest.parent)
@@ -102,18 +103,27 @@ def restore(source, dest, key):
             with os.fdopen(fd,'wb') as f:f.write(data)
             if name.endswith('.sqlite3'):sqlite_bytes(path)
         # Always leave a restore notice. No service configuration or activation.
-        (stage/'RESTORE_NOT_ACTIVE').write_text('Verify schema, identities, keys, modes and pending orders against broker evidence before any activation.\n')
+        (stage/'RESTORE_NOT_ACTIVE').write_text('Snapshot consistency: '+str(manifest.get('consistency','LEGACY'))+'\nVerify schema, identities, keys, modes and pending orders against broker evidence before any activation.\n')
         (stage/'RESTORE_NOT_ACTIVE').chmod(0o600)
         os.rename(stage,dest)
     return len(records)
 
 
+def daily_backup(root, dest_dir, key, *, accounts=None):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    dest=Path(dest_dir).absolute()/('trinity-'+datetime.now(ZoneInfo('Asia/Kolkata')).strftime('%Y-%m-%d_%H%M%S')+'.enc')
+    return backup(root,dest,key,accounts=accounts,online=True)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='action',required=True)
     b=sub.add_parser('backup');b.add_argument('--root',required=True);b.add_argument('--accounts');b.add_argument('--dest',required=True);b.add_argument('--key',required=True);b.add_argument('--quiesced',action='store_true')
+    d=sub.add_parser('daily');d.add_argument('--root',required=True);d.add_argument('--accounts');d.add_argument('--dest-dir',required=True);d.add_argument('--key',required=True)
     r=sub.add_parser('restore');r.add_argument('--source',required=True);r.add_argument('--dest',required=True);r.add_argument('--key',required=True)
     a=p.parse_args()
     if a.action=='backup':print('Encrypted snapshot SHA-256:',backup(a.root,a.dest,a.key,accounts=a.accounts,quiesced=a.quiesced))
+    elif a.action=='daily':print('Per-database online encrypted snapshot SHA-256:',daily_backup(a.root,a.dest_dir,a.key,accounts=a.accounts))
     else:print('Restored files into isolation:',restore(a.source,a.dest,a.key))
 
 if __name__=='__main__':main()

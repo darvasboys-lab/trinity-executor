@@ -286,6 +286,11 @@ class Operations:
         return f'₹{Decimal(paise)/100:,.2f}' if type(paise) is int else 'Not observed'
 
     @staticmethod
+    def _signed_money(paise):
+        if type(paise) is not int:return 'Not observed'
+        return ('+' if paise>0 else '-' if paise<0 else '')+Operations._money(abs(paise))
+
+    @staticmethod
     def _order_type(t):
         if t['side']=='SELL' and t.get('order_type','MARKET')=='MARKET':
             return 'MARKET (Ref ₹'+escape(str(t.get('reference_cmp') or 'not observed'))+')'
@@ -343,7 +348,7 @@ class Operations:
                 return False
             value=execution['trade_value_paise'];price=Decimal(value)/Decimal(r['quantity'])/100
             if r['side']=='SELL' and execution.get('position_closed') is True and execution.get('open_quantity')==0 and type(execution.get('gross_realized_paise')) is int and execution.get('entry_price') is not None:
-                lines.extend(['Entry Price: ₹'+escape(str(execution['entry_price'])),f"🏁 <b>Status: Position Closed ({escape(str(r.get('exit_reason') or 'Verified exit'))})</b>",f"Exit Filled {r['filled']}/{r['quantity']} (Open Quantity: 0)",f'Exit Price ₹{price:,.2f}', 'Exit Trade Value '+self._money(value),'Gross Realized P&amp;L '+self._money(execution['gross_realized_paise'])])
+                lines.extend(['Entry Price: ₹'+escape(str(execution['entry_price'])),f"🏁 <b>Status: Position Closed ({escape(str(r.get('exit_reason') or 'Verified exit'))})</b>",f"Exit Filled {r['filled']}/{r['quantity']} (Open Quantity: 0)",f'Exit Price ₹{price:,.2f}', 'Exit Trade Value '+self._money(value),'Gross Realized P&amp;L '+self._signed_money(execution['gross_realized_paise'])])
             else:
                 lines.extend(['✅ <b>Status: Order Executed</b>',f"Filled: {r['filled']}/{r['quantity']}",f'Execution Price ₹{price:,.2f}','Trade Value '+self._money(value)])
                 if r['side']=='SELL':lines.append('Position closure awaits actual ledger verification.')
@@ -681,6 +686,114 @@ def cap_reviewed_cash(eligible, reader):
     return out
 
 
+
+def live_eligibility(portfolio, plan, reader, master, *, clock):
+    """Read-only broker evidence for actual strategy cash and owned delivery.
+
+    The verified import is the ownership anchor. Exact aggregate comparison
+    with the broker and current ledger is required for a SELL; an unmatched
+    personal or manual trade is not adopted. All external commitments are
+    accounted once, separately from the durable executor reservations.
+    """
+    from .dhan import normalize_delivery,external_commitments
+    from .instruments import resolve
+    from .portfolio import cnc_fee_estimate
+    start=clock();reader.verify_identity()
+    snap=portfolio.ledger.snapshot();own=portfolio.ownership(snap)
+    if snap['revision']!=plan['ledger_revision']:raise ValueError('Ledger changed')
+    items={r['symbol']:r['sector'] for r in [*plan['holdings'],*plan['buy_candidates']]}
+    instruments={}
+    for symbol in items:
+        try:instruments[symbol]=resolve(master,symbol)
+        except ValueError:continue
+    # A failed order or trade book must not be interpreted as empty. Neither
+    # endpoint permits mutations. Independently handle unavailable cash.
+    orders=reader.orders();trades=reader.trades();known=portfolio.orders()
+    buys,sells,reserved,cash_known=external_commitments(orders,known,instruments,items,cnc_fee_estimate)
+    with portfolio.store._connection() as db:
+        imported=bool(db.execute("SELECT 1 FROM owned_lots WHERE user=? AND kind='IMPORT_MANIFEST'",(portfolio.user,)).fetchone())
+        linked_refs={r[0] for r in db.execute('SELECT trade_ref FROM owned_lots WHERE user=? AND synced=1',(portfolio.user,))}
+    # A known order can still have a newly confirmed fill not yet accounted.
+    # Withhold its symbol until reconcile has persisted the actual execution.
+    unmatched=set()
+    for row in trades:
+        symbol=row.get('tradingSymbol')
+        if symbol not in items:continue
+        ref=':'.join(str(row.get(k,'')) for k in ('orderId','exchangeOrderId','exchangeTradeId'))
+        if ref not in linked_refs:unmatched.add(symbol)
+    books_ok=True;observed_symbols=set()
+    try:
+        holdings,positions=reader.holdings(),reader.positions()
+        observed_symbols={r.get('tradingSymbol') for r in [*holdings,*positions]}
+        delivery,totals=normalize_delivery(holdings,positions,instruments)
+    except DhanError as exc:
+        if exc.code=='account_identity_mismatch':raise
+        delivery,totals={},{};books_ok=False
+    personal={}
+    for symbol in instruments:
+        owned=own['owned'].get(symbol,0);retained=own['personal_imported'].get(symbol,0)
+        if (books_ok and imported and symbol not in unmatched and
+                (symbol not in observed_symbols or symbol in totals) and totals.get(symbol,0)==owned+retained):
+            personal[symbol]=retained
+        else:
+            delivery.pop(symbol,None)
+            # Unknown ownership in a candidate cannot be silently adopted.
+            if owned or retained or symbol in observed_symbols or symbol in unmatched:
+                if symbol in items:buys[symbol]=items[symbol]
+    sells.update(unmatched)
+    try:cap=reader.funds()['cnc_cash_cap_paise'] if cash_known else None
+    except (DhanError,KeyError,TypeError) as exc:
+        if isinstance(exc,DhanError) and exc.code=='account_identity_mismatch':raise
+        cap=None
+    # Use the conservative withdrawable cash ceiling and the reconciled actual
+    # ledger cash, never nominal buying power. Unknown books/identity fail.
+    eligible=portfolio.eligibility(broker_cash=cap if books_ok else None,strategy_cash=snap['cash'],broker_delivery=delivery,
+        personal_quantity=personal,external_reserved=reserved,open_buys=buys,open_sells=sells)
+    if portfolio.ledger.snapshot()['revision']!=snap['revision']:raise ValueError('Ledger changed')
+    # The read-only inputs precede the fresh quote fetch; bound observation
+    # age without inventing an exchange timestamp. Quiet-stock quote receipt
+    # is independently checked by the unchanged execution freshness policy.
+    if not 0<=(clock()-start).total_seconds()<=30:raise ValueError('Broker books stale')
+    return eligible
+
+
+def reconcile_daybook(portfolio,reader,*,trade_timezone):
+    """Only match complete account-bound daybook executions to existing intents.
+
+    No automatic import of external trades; absence or inconsistent evidence
+    keeps an unresolved intent visible. Confirmed fills are locally accounted.
+    """
+    from .execution import OPEN,normalize_order_report
+    from .portfolio import trade_stamp
+    orders=reader.orders();trades=reader.trades()
+    by_id={};by_corr={};by_trade={}
+    for row in orders:
+        oid=row.get('orderId');corr=row.get('correlationId')
+        if not isinstance(oid,str) or not oid or oid in by_id:raise ValueError('Ambiguous order book')
+        by_id[oid]=row
+        if corr:by_corr.setdefault(corr,[]).append(row)
+    for row in trades:
+        oid=row.get('orderId')
+        if not isinstance(oid,str) or not oid:raise ValueError('Invalid trade book')
+        by_trade.setdefault(oid,[]).append(row)
+    unresolved=0
+    for intent in portfolio.orders():
+        if intent['state'] not in OPEN:continue
+        try:
+            if intent['client_id']!=reader.client_id:raise ValueError('Foreign intent')
+            matches=by_corr.get(intent['correlation'],[])
+            if len(matches)!=1:raise ValueError('Unavailable or ambiguous intent')
+            row=matches[0];oid=row['orderId']
+            if intent.get('order_id') not in (None,oid):raise ValueError('Order reference mismatch')
+            report=normalize_order_report(row,by_trade.get(oid,[]),reader.client_id,intent['correlation'])
+            if any(trade_stamp(t['exchange_time'],trade_timezone)[:10]!=intent['trade_date'] for t in report['trades']):raise ValueError('Execution session mismatch')
+            portfolio.reconcile(intent['version'],report)
+            if report['status'] in ('OPEN','UNKNOWN'):unresolved+=1
+        except (KeyError,TypeError,ValueError):
+            portfolio.note(intent['version'],'Daybook observation unavailable or inconsistent');unresolved+=1
+    result=portfolio.sync_confirmed({},trade_timezone=trade_timezone)
+    return {**result,'unresolved_orders':unresolved}
+
 def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None, maintain=None, resolve=None, send=None):
     """Pre-live scheduled command path. No place/modify/cancel adapter exists.
 
@@ -712,12 +825,12 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
             reason='LOCKED: no live cancellation adapter; verify pending broker orders independently'
         elif job=='reconcile':
             if reconcile is None or (t<time(15,30) and not any(r['trade_date']<day for r in journal.orders())):raise ValueError('No reconciliation window/evidence')
-            result.update(reconcile(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') else 'OK'
+            result.update(reconcile(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') or result.get('unresolved_orders') or result.get('book_unavailable') else 'OK'
             reason='Confirmed local accounting only; no broker replay'
             if send is not None:ops.closing_message(journal.view(clock()),clock(),resolve=resolve,send=send,dry_run=True)
         elif job=='maintenance':
             if not time(17)<=t<time(18) or maintain is None:raise ValueError('No maintenance window/evidence')
-            result.update(maintain(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') or result.get('token_error') else 'OK';reason='Read-only/token maintenance; no orders'
+            result.update(maintain(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') or result.get('token_error') or result.get('unresolved_orders') or result.get('book_unavailable') else 'OK';reason='Read-only/token maintenance; no orders'
         else:raise ValueError('Unknown job')
     except Exception:
         # Do not emit exception details, broker secrets, paths or private evidence.
@@ -785,8 +898,12 @@ def production_cli(args):
         master=parse_master(raw.decode('utf-8-sig'))
         if args.trade_timezone is None:raise SystemExit('Verified quote timezone required')
         def prepare(store):
-            p=portfolio(store);data=evidence(store)
+            p=portfolio(store);data=evidence(store,required=False)
             def eligibility(user,plan,reader):
+                if args.evidence_dir is None:
+                    snap=p.ledger.snapshot();own=p.ownership(snap)
+                    Operations(store).ownership_notice(own['owned'],{r['symbol']:r['quantity'] for r in snap['positions']},clock())
+                    return live_eligibility(p,plan,reader,master,clock=clock)
                 at=datetime.fromisoformat(data['observed_at']);now=clock()
                 if not aware(at) or not 0<=(now-at).total_seconds()<=5 or at.astimezone(IST).date().isoformat()!=plan['trade_date']:
                     raise ValueError('Current normalized cash/ownership evidence required')
@@ -805,7 +922,12 @@ def production_cli(args):
         if data.get('reports'):
             for item in data['reports']:p.reconcile(item['version'],item['report'])
         if args.trade_timezone is None:raise ValueError('Verified trade timezone required')
-        result=p.sync_confirmed(data.get('fee_evidence',{}),trade_timezone=args.trade_timezone)
+        if args.evidence_dir is None:
+            try:result=reconcile_daybook(p,reader_for_account(store),trade_timezone=args.trade_timezone)
+            except (DhanError,ValueError,KeyError,TypeError):
+                # Existing confirmed evidence can still be accounted locally.
+                result=p.sync_confirmed({},trade_timezone=args.trade_timezone);result['unresolved_orders']=sum(r['state'] in ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING') for r in p.orders());result['book_unavailable']=True
+        else:result=p.sync_confirmed(data.get('fee_evidence',{}),trade_timezone=args.trade_timezone)
         if send is not None:
             try:Operations(store).order_notices(p,clock(),resolve=resolve,send=send,portfolio=p,dry_run=True)
             except Exception:pass

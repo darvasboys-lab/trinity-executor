@@ -1,0 +1,12 @@
+# Disabled example; install/enable only after operator verification.
+[Unit]
+Description=Trinity Executor backup (IST)
+
+[Timer]
+OnCalendar=*-*-* 18:00:00 Asia/Kolkata
+Persistent=false
+AccuracySec=1s
+Unit=trinity-executor-backup.service
+
+[Install]
+WantedBy=timers.target

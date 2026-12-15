@@ -272,7 +272,7 @@ class DhanReader:
         self._verified = False
 
     def _read(self, method, path, body=None):
-        allowed={('GET','/fundlimit'),('GET','/profile'),('GET','/holdings'),('GET','/positions'),('POST','/marketfeed/ltp'),('POST','/marketfeed/quote')}
+        allowed={('GET','/fundlimit'),('GET','/profile'),('GET','/holdings'),('GET','/positions'),('GET','/orders'),('GET','/trades'),('POST','/marketfeed/ltp'),('POST','/marketfeed/quote')}
         if (method,path) not in allowed:
             raise DhanError('read_only_endpoint_required')
         return request(method, API+path, headers={'access-token':self.token, 'client-id':self.client_id},
@@ -347,6 +347,23 @@ class DhanReader:
             raise DhanError('account_identity_mismatch')
         return rows
 
+    def _book(self, path):
+        self.verify_identity()
+        rows=self._read('GET',path)
+        if not isinstance(rows,list) or any(not isinstance(r,dict) for r in rows):
+            raise DhanError('unexpected_broker_response')
+        if any(str(r.get('dhanClientId',''))!=self.client_id or
+               ('clientId' in r and str(r['clientId'])!=self.client_id) for r in rows):
+            self._verified=False
+            raise DhanError('account_identity_mismatch')
+        return rows
+
+    def orders(self):
+        return self._book('/orders')
+
+    def trades(self):
+        return self._book('/trades')
+
     def ltp(self, ids):
         if not ids or len(ids)>1000 or any(type(i) is not int or i<=0 for i in ids):
             raise DhanError('invalid_security_ids')
@@ -403,6 +420,131 @@ class DhanReader:
         except (KeyError,TypeError):
             raise DhanError('quote_unavailable') from None
 
+
+
+def whole(value, *, signed=False):
+    """Broker whole-share fields; never coerce floats, booleans or fractions."""
+    if type(value) is int:n=value
+    elif isinstance(value,str) and re.fullmatch(r'-?[0-9]{1,15}',value):n=int(value)
+    else:raise ValueError('Invalid broker quantity')
+    if (not signed and n<0) or abs(n)>2**53-1:raise ValueError('Invalid broker quantity')
+    return n
+
+
+def matched_symbol(row, instruments, *, holding=False):
+    """Exact master ID + symbol match; no fuzzy or cross-exchange match."""
+    if holding:
+        if row.get('exchange') not in ('NSE','ALL','NSE_EQ'):return None
+    elif row.get('exchangeSegment')!='NSE_EQ':return None
+    symbol=row.get('tradingSymbol');inst=instruments.get(symbol)
+    if inst is None:return None
+    if inst.exchange_segment!='NSE_EQ' or str(row.get('securityId'))!=str(inst.security_id):
+        raise ValueError('Broker instrument mismatch')
+    return symbol
+
+
+def normalize_delivery(holdings, positions, instruments):
+    """Conservative lower bound on eligible delivery, plus prior holding totals.
+
+    Holdings are the prior-session demat/T1 book per the documented API. Subtract
+    today's gross CNC sells once from the settled quantity; positive intraday
+    buys never increase sellable delivery. Independently cap by available minus
+    T1 and collateral. Return the already-net convention, movement=0, so the
+    PortfolioJournal cannot subtract the movement again. Real field semantics
+    still require staging verification. Ambiguous rows withhold the symbol.
+    """
+    if not isinstance(holdings,list) or not isinstance(positions,list):
+        raise ValueError('Holdings and positions evidence required')
+    held={};moves={};bad=set()
+    for r in holdings:
+        s=r.get('tradingSymbol')
+        if s not in instruments:continue
+        try:
+            if matched_symbol(r,instruments,holding=True)!=s or s in held:raise ValueError
+            dp,t1,available,collateral,total=(whole(r[k]) for k in ('dpQty','t1Qty','availableQty','collateralQty','totalQty'))
+            if total!=dp+t1 or available>total or collateral>dp:raise ValueError
+            held[s]=(dp,t1,available,collateral,total)
+        except (KeyError,TypeError,ValueError):bad.add(s)
+    for r in positions:
+        s=r.get('tradingSymbol')
+        if s not in instruments:continue
+        try:
+            # A non-CNC or cross-exchange position in this symbol makes
+            # attribution ambiguous; do not silently assume it is unrelated.
+            if matched_symbol(r,instruments)!=s or r.get('productType')!='CNC' or s in moves:raise ValueError
+            buys,sells=whole(r['dayBuyQty']),whole(r['daySellQty'])
+            net=whole(r['netQty'],signed=True)
+            if net!=buys-sells:raise ValueError
+            if whole(r.get('carryForwardBuyQty',0)) or whole(r.get('carryForwardSellQty',0)):raise ValueError
+            moves[s]=(buys,sells)
+        except (KeyError,TypeError,ValueError):bad.add(s)
+    delivery={};totals={}
+    for s,(dp,t1,available,collateral,total) in held.items():
+        if s in bad:continue
+        buys,sells=moves.get(s,(0,0))
+        if total+buys<sells:continue
+        eligible=max(0,min(dp-collateral-sells,available-t1))
+        delivery[s]={'settled':eligible,'movement':0,'blocked':0,'basis':'net'}
+        totals[s]=total+buys-sells
+    return delivery,totals
+
+
+BROKER_TERMINAL={'TRADED','CANCELLED','EXPIRED','REJECTED'}
+
+
+def external_commitments(rows, known, instruments, sectors, fee_reserve):
+    """Exclude exact journal-owned orders, reserve every other pending BUY.
+
+    Unpriced/unsupported BUY exposure makes eligible cash unknown. Unrelated
+    personal orders do not consume Trinity slots, but their cash is reserved.
+    An unknown status is potentially open; malformed relevant evidence fails.
+    """
+    by_corr={r['correlation']:r for r in known};by_id={r['order_id']:r for r in known if r.get('order_id')}
+    buys={};sells=set();reserved=0;cash_known=True;seen=set()
+    for row in rows:
+        oid=row.get('orderId');corr=row.get('correlationId')
+        if not isinstance(oid,str) or not oid or oid in seen:raise ValueError('Ambiguous order book')
+        seen.add(oid);old=by_id.get(oid) or by_corr.get(corr)
+        qty=whole(row['quantity']);filled=whole(row['filledQty']);status=row.get('orderStatus')
+        if not qty or filled>qty or (status=='TRADED' and filled!=qty) or (status=='REJECTED' and filled):
+            raise ValueError('Inconsistent broker order quantities')
+        if old is not None:
+            # Exclude only the exact committed journal action. A conflicting
+            # broker match is not eligible evidence for either side.
+            if (str(row.get('dhanClientId'))!=old['client_id'] or corr!=old['correlation'] or
+                old.get('order_id') not in (None,oid) or str(row.get('securityId'))!=str(old['security_id']) or
+                row.get('transactionType')!=old['side'] or whole(row.get('quantity'))!=old['quantity'] or
+                row.get('productType')!='CNC' or row.get('exchangeSegment')!='NSE_EQ' or row.get('validity')!='DAY' or
+                row.get('orderType')!=old.get('order_type','LIMIT')):
+                raise ValueError('Broker order conflicts with journal')
+            if old['state'] in ('FILLED','CANCELLED','EXPIRED','REJECTED') and (status not in BROKER_TERMINAL or filled!=old['filled']):
+                raise ValueError('Terminal journal order conflicts with broker')
+            continue
+        if row.get('orderStatus') in BROKER_TERMINAL:continue
+        side=row.get('transactionType');symbol=row.get('tradingSymbol')
+        if side not in ('BUY','SELL') or not isinstance(symbol,str) or not symbol:raise ValueError('Unknown open order identity')
+        if row.get('exchangeSegment')=='NSE_EQ':
+            by_security=[s for s,inst in instruments.items() if str(inst.security_id)==str(row.get('securityId'))]
+            if by_security and by_security!=[symbol] or symbol in instruments and matched_symbol(row,instruments)!=symbol:
+                raise ValueError('Open order instrument mismatch')
+        if symbol in instruments:
+            # Block a matching symbol even if the external order uses another
+            # equity segment. Never treat the external order as ours.
+            if side=='BUY':buys[symbol]=sectors[symbol]
+            else:sells.add(symbol)
+        if side=='BUY':
+            try:
+                qty=whole(row['quantity']);filled=whole(row['filledQty'])
+                if filled>qty:raise ValueError
+                remaining=qty-filled
+                if row.get('remainingQuantity') is not None and whole(row['remainingQuantity'])!=remaining:raise ValueError
+                if not remaining:continue
+                price=number(row['price'])*100
+                if row.get('orderType')!='LIMIT' or row.get('exchangeSegment')!='NSE_EQ' or row.get('productType')!='CNC' or price<=0 or price!=price.to_integral_value():raise ValueError
+                sid=whole(row['securityId']);p=int(price)
+                reserved+=remaining*p+fee_reserve('BUY',sid,remaining,p)
+            except (KeyError,TypeError,ValueError,DhanError,ArithmeticError):cash_known=False
+    return buys,sells,reserved,cash_known
 
 def obtain_token(config, transport=None, *, now=None):
     """One adjacent-window retry on explicit Invalid TOTP; never retry ambiguous auth."""

@@ -489,3 +489,39 @@ class DhanOrderFixtureAdapter:
             return True
         # Explicit non-success is not proof of order cancellation.
         r.raise_for_status();return False
+
+
+def broker_error_body(data):
+    return isinstance(data,dict) and bool(data.get('errorCode') or data.get('errorType') or
+        str(data.get('status','')).lower() in ('failure','failed','error') or data.get('orderStatus')=='REJECTED')
+
+
+def normalize_order_report(row, trades, client_id, correlation):
+    """Normalize account-bound v2 evidence shared by lookup and daybook replay."""
+    from .dhan import whole
+    key=DhanOrderFixtureAdapter._key
+    oid=key(row['orderId']);corr=key(correlation);side=row.get('transactionType')
+    kind='LIMIT' if side=='BUY' else 'MARKET'
+    if (str(row.get('dhanClientId'))!=client_id or row.get('correlationId')!=corr or
+        row.get('exchangeSegment')!='NSE_EQ' or row.get('productType')!='CNC' or
+        side not in ('BUY','SELL') or row.get('orderType')!=kind or row.get('validity')!='DAY' or
+        row.get('afterMarketOrder') not in (None,False)):
+        raise ValueError('Foreign or inconsistent order')
+    qty,filled,sid=(whole(row[k]) for k in ('quantity','filledQty','securityId'))
+    if not qty or not sid or filled>qty:raise ValueError('Invalid order quantities')
+    status={'TRANSIT':'OPEN','PENDING':'OPEN','PART_TRADED':'OPEN','TRADED':'FILLED','CANCELLED':'CANCELLED','EXPIRED':'EXPIRED','REJECTED':'REJECTED'}.get(row.get('orderStatus'),'UNKNOWN')
+    if not isinstance(trades,list):raise ValueError('Unavailable trade book')
+    clean=[];seen=set()
+    for t in trades:
+        if (str(t.get('dhanClientId'))!=client_id or t.get('orderId')!=oid or
+            str(t.get('securityId'))!=str(sid) or t.get('transactionType')!=side or
+            t.get('exchangeSegment')!='NSE_EQ' or t.get('productType')!='CNC' or t.get('orderType')!=kind or
+            ('correlationId' in t and t['correlationId']!=corr)):
+            raise ValueError('Foreign trade evidence')
+        ref=oid+':'+key(t['exchangeOrderId'])+':'+key(t['exchangeTradeId'])
+        n=whole(t['tradedQuantity']);stamp=t['exchangeTime']
+        if not n or ref in seen or not isinstance(stamp,str) or not stamp:raise ValueError('Invalid trade evidence')
+        seen.add(ref)
+        clean.append(dict(ref=ref,quantity=n,price_paise=paise(t['tradedPrice']),exchange_time=stamp))
+    if sum(t['quantity'] for t in clean)!=filled:raise ValueError('Incomplete trade evidence')
+    return dict(client_id=client_id,correlation=corr,order_id=oid,security_id=sid,side=side,quantity=qty,filled=filled,status=status,trades=clean)

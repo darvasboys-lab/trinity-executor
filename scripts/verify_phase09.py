@@ -158,12 +158,13 @@ def offline(reference_root, ledger_source, *, expected_commit=None, fixture=Fals
              'TRINITY_LEDGER_SOURCE':str(ledger),'TRINITY_PARITY_SOURCE':str(js),'PYTHONDONTWRITEBYTECODE':'1',
              'PYTEST_DISABLE_PLUGIN_AUTOLOAD':'1'}
         xml=temp/'results.xml'
-        timer=(APP/'deploy/trinity-executor-rehearsal.timer.example').read_text()
-        expression=next(line.split('=',1)[1] for line in timer.splitlines() if line.startswith('OnCalendar='))
+        timers=sorted((APP/'deploy').glob('*.timer.example'))
+        expressions=[(p.name,line.split('=',1)[1]) for p in timers for line in p.read_text().splitlines() if line.startswith('OnCalendar=')]
+        if len(expressions)!=len(timers) or not expressions:raise ValueError('Timer expressions missing')
         commands=[('pytest',[sys.executable,'-m','pytest','-q','-p','no:cacheprovider',f'--junitxml={xml}']),
                   ('signal_js',['node',str(js_test)]),('ui_fixture',['node','scripts/ui_fixture_test.js']),
                   ('http_smoke',[sys.executable,'scripts/smoke.py']),
-                  ('timer_syntax',['systemd-analyze','calendar',expression])]
+                  *[(f'timer_syntax:{name}',['systemd-analyze','calendar',expression]) for name,expression in expressions]]
         outcomes={}
         for label,cmd in commands:
             try:

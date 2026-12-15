@@ -1,0 +1,16 @@
+# Template only; replace every @PLACEHOLDER@, review the private environment file.
+# Phase 09 execute/cutoff intentionally return locked/non-success; no live mutation.
+[Unit]
+Description=Trinity Executor backup
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@APP@
+EnvironmentFile=@PRIVATE_ENV@
+ExecStart=@VENV@/bin/python scripts/backup.py daily --root @RUNTIME_ROOT@ --accounts @ACCOUNTS_DIR@ --dest-dir @BACKUP_DIR@ --key @RECOVERY_KEY@
+UMask=0077
+NoNewPrivileges=true
+TimeoutStartSec=180s
+PrivateNetwork=true

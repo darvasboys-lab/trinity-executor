@@ -1,0 +1,15 @@
+# Template only; replace every @PLACEHOLDER@, review the private environment file.
+# Phase 09 execute/cutoff intentionally return locked/non-success; no live mutation.
+[Unit]
+Description=Trinity Executor cutoff
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@APP@
+EnvironmentFile=@PRIVATE_ENV@
+ExecStart=@VENV@/bin/python -m executor.jobs cutoff --root @RUNTIME_ROOT@ --active-app @ACTIVE_APP@ --accounts @ACCOUNTS_DIR@ --auth-dir @AUTH_DIR@ $TRINITY_REVIEWED_CALENDAR_ARGS --trade-timezone $TRINITY_TRADE_TIMEZONE $TRINITY_NOTIFICATION_ARGS
+UMask=0077
+NoNewPrivileges=true
+TimeoutStartSec=55s

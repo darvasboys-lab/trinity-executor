@@ -1,0 +1,12 @@
+# Disabled example; install/enable only after operator verification.
+[Unit]
+Description=Trinity Executor prepare (IST)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 15:10:00 Asia/Kolkata
+Persistent=false
+AccuracySec=1s
+Unit=trinity-executor-prepare.service
+
+[Install]
+WantedBy=timers.target

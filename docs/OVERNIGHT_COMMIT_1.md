@@ -1,0 +1,7 @@
+# Overnight milestone 1 — read-only collector and deployment templates
+
+Base: 4818cb6. Only executor files. Conservative default: unknown/malformed broker evidence does not imply zero holdings, available cash or eligible ownership. Actual ownership remains anchored to verified imported lots and the existing ledger. No live mutation adapter or new approval marker in this milestone.
+
+Read-only Dhan books normalize settled delivery and signed CNC intraday movement, count external outstanding order commitments separately, and reconcile only matched durable Trinity order identities and confirmed exchange fills. Reviewed `--evidence-dir` remains supported. Funds failure does not disable independently proven sellable ownership. Gross P&L uses signed currency formatting. Six example service/timer pairs are disabled until explicitly installed by an operator; scheduled encrypted backup is per-database online snapshot, not a cross-database atomic restore point. No timer installed or production state touched.
+
+Local verification: Python 3.13.5, 319 pytest tests passed, zero failures/skips; Node UI fixture PASS; compileall PASS; verify_phase09.py offline PASS using reviewed reference excerpts (30 mapped scenarios, release acceptance false). Actual broker field semantics, VM Python 3.11.18, official calendar, off-VM restoration and scheduled private rehearsals remain pending. No real broker mutations.
