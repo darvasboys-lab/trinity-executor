@@ -208,9 +208,15 @@ def test_negative_group_delivery(env,monkeypatch,kind):
 
 def test_group_override_precedence_registered_only_and_no_fallback(env,monkeypatch):
     _,auth,u,_=env
-    monkeypatch.setenv('TRINITY_EXECUTOR_CHAT_ID','-100111')
+    original=pairing(auth,'aman')
     monkeypatch.setenv('TRINITY_EXECUTOR_CHAT_ID_UDIT','-100222')
-    assert pairing(auth,'udit')=='-100222' and pairing(auth,'aman')=='-100111'
+    assert pairing(auth,'udit')=='-100222' and pairing(auth,'aman')==original
+    monkeypatch.setenv('TRINITY_EXECUTOR_CHAT_ID','-100111')
+    with pytest.raises(ValueError,match='Shared Telegram override unsupported'):
+        pairing(auth,'aman')
+    assert pairing(auth,'udit')=='-100222'
+    monkeypatch.setenv('TRINITY_EXECUTOR_CHAT_ID_AMAN','-100333')
+    assert pairing(auth,'aman')=='-100333'
     with sqlite3.connect(auth/'users.sqlite3') as db:
         db.execute("UPDATE users SET pw=NULL WHERE id='aman'")
     assert pairing(auth,'aman') is None
@@ -244,3 +250,14 @@ def test_group_override_does_not_redirect_pending_dm(env,monkeypatch):
     assert not u.deliver('group:pending','original',NOW,resolve=resolve,send=reject)
     assert calls==['101']
     assert u.view(NOW)['telegram']['deliveries'][0]['state']=='PAIRING_CHANGED'
+
+
+def test_shared_group_override_never_sends_or_falls_back(env,monkeypatch):
+    _,auth,u,a=env
+    monkeypatch.setenv('TRINITY_EXECUTOR_CHAT_ID','-100999')
+    calls=[]
+    for ops in (u,a):
+        assert not ops.deliver('group:shared-blocked','must not send',NOW,
+            resolve=lambda user:pairing(auth,user),send=lambda *args:calls.append(args))
+        assert ops.view(NOW)['telegram']['deliveries'][0]['state']=='PAIRING_UNAVAILABLE'
+    assert calls==[]

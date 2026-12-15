@@ -71,11 +71,11 @@ CHAT_ID = re.compile(r'-?[1-9][0-9]{0,19}')
 
 
 def pairing(auth_dir, user):
-    """Registered account pairing or explicit operator group override.
+    """Registered account pairing or explicit per-account group override.
 
-    Per-user override takes precedence over the shared override. An invalid
-    configured override fails closed instead of falling back to a DM. Only a
-    registered account can use the override; never read a browser chat ID.
+    A shared override is unsupported. Invalid configured overrides fail closed
+    instead of falling back to a DM. Only a registered account can use an
+    override; never read a browser chat ID.
     """
     import os
     if user not in ('udit', 'aman'):
@@ -92,12 +92,14 @@ def pairing(auth_dir, user):
         db.execute('PRAGMA query_only=ON')
         row = db.execute('SELECT chat FROM users WHERE id=? AND pw IS NOT NULL', (user,)).fetchone()
     if row is None:return None
-    for key in ('TRINITY_EXECUTOR_CHAT_ID_'+user.upper(),'TRINITY_EXECUTOR_CHAT_ID'):
-        if key in os.environ:
-            chat=os.environ[key]
-            if not CHAT_ID.fullmatch(chat) or not chat.startswith('-'):
-                raise ValueError('Invalid explicit Telegram group destination')
-            return chat
+    key='TRINITY_EXECUTOR_CHAT_ID_'+user.upper()
+    if key in os.environ:
+        chat=os.environ[key]
+        if not CHAT_ID.fullmatch(chat) or not chat.startswith('-'):
+            raise ValueError('Invalid explicit Telegram group destination')
+        return chat
+    if 'TRINITY_EXECUTOR_CHAT_ID' in os.environ:
+        raise ValueError('Shared Telegram override unsupported; configure per account')
     chat=row[0]
     return chat if isinstance(chat,str) and CHAT_ID.fullmatch(chat) else None
 
