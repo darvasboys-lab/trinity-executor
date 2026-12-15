@@ -24,3 +24,5 @@ footer{text-align:center;padding:14px 0;letter-spacing:.02em;font-weight:var(--w
 
 /* Shared reading rhythm across every tab. */
 article h2{line-height:1.35}article p:not(.note){line-height:1.55}.facts dt,.facts dd{padding-top:10px;padding-bottom:10px}.record p{color:var(--muted);font-size:var(--font-note)}.record button{min-height:44px;text-align:center}button{-webkit-appearance:none;appearance:none}select{line-height:normal}#connection{white-space:pre-line;font-size:var(--font-note);line-height:1.6}#connection:empty,#startingStatus:empty,#pairing:empty{display:none}.full-action{height:auto;min-height:44px}#preferences{margin-bottom:0}.environment-options{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}#ops dd,#routeStatus,#tokenValidTill{overflow-wrap:anywhere}
+
+#overview .facts dt,#overview .facts dd{overflow-wrap:break-word}#overview details{padding-bottom:0}#healthDetails dt,#healthDetails dd{font-size:var(--font-note)}

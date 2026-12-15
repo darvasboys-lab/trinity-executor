@@ -28,7 +28,7 @@ def main():
         browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH','/usr/bin/chromium'),headless=True,args=['--no-sandbox'])
         page=browser.new_page(viewport={'width':390,'height':844});page.route('**/*',route)
         errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
-        page.goto(BASE+'/executor/');page.get_by_text('UDIT · Manual Approval · CNC').wait_for();page.get_by_text('Status report outdated',exact=True).wait_for()
+        page.goto(BASE+'/executor/');page.get_by_text('UDIT · Manual Approval · CNC').wait_for();page.get_by_text('Health & scheduler details',exact=True).click();page.get_by_text('Status report outdated',exact=True).wait_for()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert page.locator('.tm-global a[aria-current="page"]').inner_text().strip()=='Executor'
         assert page.locator('.tm-global').evaluate("(e)=>getComputedStyle(e).position")=='fixed'
