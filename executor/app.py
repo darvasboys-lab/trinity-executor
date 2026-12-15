@@ -1,4 +1,4 @@
-"""Phase 07: private ticket and accounting status; no broker mutation routes."""
+"""Phase 08: private tickets, accounting and operations status; no broker mutation routes."""
 import json
 import os
 import sqlite3
@@ -16,6 +16,7 @@ from .account_store import AccountStore
 from .auth import SessionAuth
 from .dhan import DhanError, test_connection
 from .tickets import TicketJournal, TicketConflict
+from .jobs import Operations, pairing
 
 PREFIX = '/api/trinity-executor'
 
@@ -60,7 +61,7 @@ class Approval(BaseModel):
     version: str = Field(pattern=r'^[a-f0-9]{64}$')
 
 
-def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clock=lambda: datetime.now(timezone.utc)):
+def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clock=lambda: datetime.now(timezone.utc), auth_dir=None):
     app = FastAPI(title='Trinity Executor', version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware('http')
@@ -84,11 +85,19 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
             raise HTTPException(503, 'Private account storage unavailable') from None
 
     def status(user, store):
-        return {'user': user, **store.settings(), 'product': 'CNC', 'credentials_saved': store.has_credentials(), 'broker_connected': None}
+        try:
+            paired=bool(pairing(auth_dir,user)) if auth_dir else None
+        except (OSError,ValueError,sqlite3.Error):
+            paired=None
+        ops=Operations(store).view(clock(),paired)
+        observation=ops['observation']
+        return {'user':user,**store.settings(),'product':'CNC','credentials_saved':store.has_credentials(),
+                'broker_connected':observation['connected'] if observation else None,
+                'operations':ops,'live_enabled':False}
 
     @app.get('/healthz')
     def health():
-        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '07'}
+        return {'service': 'trinity-executor', 'version': __version__, 'status': 'ok', 'phase': '08'}
 
     @app.get(PREFIX + '/status')
     def get_status(request: Request):
@@ -145,4 +154,4 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
 
 origin = os.environ.get('TRINITY_PUBLIC_ORIGIN')
 root = Path(os.environ.get('TRINITY_EXECUTOR_ROOT', str(Path.home() / 'Trinity' / 'executor')))
-app = create_app(root, SessionAuth(origin) if origin else None)
+app = create_app(root, SessionAuth(origin) if origin else None, auth_dir=os.environ.get('TRINITY_AUTH_DIR'))

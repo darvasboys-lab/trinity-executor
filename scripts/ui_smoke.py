@@ -1,0 +1,47 @@
+"""Offline browser smoke: run with Playwright and installed Chromium. No external network."""
+from pathlib import Path
+import os
+from playwright.sync_api import sync_playwright
+
+WEB=Path(__file__).resolve().parents[1]/'web'
+BASE='http://127.0.0.1:18775'
+
+
+def main():
+    calls=[];context={'user':'udit','mode':'Manual Approval','dry':False,'foreign':False}
+    def route(r):
+        req=r.request;path=req.url.removeprefix(BASE);user=context['user'];calls.append((req.method,path,req.post_data_json if req.method=='POST' else None))
+        if path=='/executor/':return r.fulfill(path=str(WEB/'index.html'),content_type='text/html')
+        if path in ('/executor/executor.js','/executor/executor.css'):
+            return r.fulfill(path=str(WEB/path.rsplit('/',1)[-1]),content_type='application/javascript' if path.endswith('.js') else 'text/css')
+        if path=='/api/trinity-v2/auth/session':return r.fulfill(json={'authenticated':True,'user':user,'csrf':'fake-csrf'})
+        if path=='/api/trinity-executor/status':
+            return r.fulfill(json={'user':'aman' if context['foreign'] else user,'mode':context['mode'],'operations':{'runner':{'state':'STALE'},'observation':{'signal_date':'2026-12-14','funds':{'equity_paise':300000000},'holdings':[{'symbol':'ABC','quantity':28,'personal_quantity':2,'sector':'<img src=x onerror=alert(1)>','basis':100000}],'history':[]},'telegram':{'paired':True,'deliveries':[]}}})
+        if path=='/api/trinity-executor/plan':return r.fulfill(json={'user':user,'actionable':True,'dry_run':context['dry'],'tickets':[{'side':'BUY','symbol':'ABC','quantity':5,'limit_price':'100.05','state':'PREVIEW','version':'a'*64,'fee_reserve_paise':50}],'orders':[]})
+        if path in ('/api/trinity-executor/approve','/api/trinity-executor/pause','/api/trinity-executor/setup'):
+            assert req.headers['x-trinity-csrf']=='fake-csrf' and req.headers['x-trinity-action']=='executor-v1'
+            if path.endswith('/pause'):context['mode']='Paused' if req.post_data_json['paused'] else 'Manual Approval'
+            return r.fulfill(json={'user':user})
+        if path=='/api/trinity-executor/test-dhan':return r.fulfill(status=503,json={'user':user,'connected':False,'reason':'egress_mismatch','observed_egress':'192.0.2.1','intended_egress':'192.0.2.2'})
+        return r.abort()
+    with sync_playwright() as p:
+        browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH','/usr/bin/chromium'),headless=True,args=['--no-sandbox'])
+        page=browser.new_page(viewport={'width':390,'height':844});page.route('**/*',route)
+        errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
+        page.goto(BASE+'/executor/');page.get_by_text('UDIT · Manual Approval · CNC').wait_for();page.get_by_text('STALE',exact=True).wait_for()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        page.get_by_role('button',name='Holdings',exact=True).click();page.get_by_text('Strategy 28 · Personal 2',exact=False).wait_for();assert page.locator('img').count()==0
+        page.get_by_role('button',name='Tickets',exact=True).click();page.get_by_role('button',name='Approve',exact=True).click();page.get_by_text('Saved. No order submitted.').wait_for();page.wait_for_timeout(150)
+        assert ('POST','/api/trinity-executor/approve',{'version':'a'*64}) in calls
+        context['dry']=True;page.get_by_role('button',name='Refresh',exact=True).click();page.wait_for_timeout(150);assert page.get_by_role('button',name='Approve',exact=True).count()==0
+        page.set_viewport_size({'width':1366,'height':768});assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        page.get_by_role('button',name='Setup',exact=True).click();page.get_by_role('button',name='Pause',exact=True).click();page.get_by_text('UDIT · Paused · CNC').wait_for()
+        assert not any(path.endswith('/test-dhan') for _,path,_ in calls)
+        page.get_by_role('button',name='Test Dhan connection').click();page.get_by_text('egress_mismatch',exact=False).wait_for()
+        context['foreign']=True;page.get_by_role('button',name='Refresh',exact=True).click();page.get_by_text('Private session unavailable').wait_for();assert page.locator('#holdingRows').inner_text()==''
+        assert not errors,errors
+        assert not any('/orders' in path for _,path,_ in calls)
+        browser.close()
+    print('Chromium UI smoke PASS: mobile/laptop, private views, escaped text, approvals, pause, DRY RUN, no auto broker reads, foreign response denial')
+
+if __name__=='__main__':main()

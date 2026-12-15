@@ -1,0 +1,189 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime,timedelta
+from pathlib import Path
+import sqlite3
+import json
+import threading
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from executor.account_store import AccountStore
+from executor.app import create_app,PREFIX
+from executor.auth import SessionAuth
+from executor.jobs import Operations,pairing,TelegramSender,DeliveryRejected,DeliveryUnknown
+from executor.paths import initialize
+from executor.tickets import IST,TicketJournal
+
+NOW=datetime(2026,12,15,15,10,tzinfo=IST)
+
+@pytest.fixture
+def env(tmp_path):
+    root=tmp_path/'executor';initialize(root,('udit','aman'))
+    auth=tmp_path/'auth';auth.mkdir(mode=0o700);db=auth/'users.sqlite3'
+    with sqlite3.connect(db) as c:
+        c.execute('CREATE TABLE users(id TEXT PRIMARY KEY,pw BLOB,chat TEXT UNIQUE)')
+        c.executemany('INSERT INTO users VALUES(?,?,?)',[('udit',b'test','101'),('aman',b'test','202')])
+    db.chmod(0o600)
+    return root,auth,Operations(AccountStore(root,'udit')),Operations(AccountStore(root,'aman'))
+
+
+def test_pairing_private_read_only(env):
+    _,auth,_,_=env;db=auth/'users.sqlite3';before=db.read_bytes()
+    assert pairing(auth,'udit')=='101' and pairing(auth,'aman')=='202'
+    assert before==db.read_bytes()
+    with pytest.raises(ValueError):pairing(auth,'../aman')
+    db.chmod(0o644)
+    with pytest.raises(PermissionError):pairing(auth,'udit')
+
+
+def test_d04_actual_runner_stale_not_http(env):
+    _,_,u,a=env
+    assert u.view(NOW)['runner']['state']=='NOT_OBSERVED'
+    u.heartbeat(NOW,NOW+timedelta(minutes=10),job='prepare',outcome='OK')
+    assert u.view(NOW)['runner']['state']=='OK'
+    later=NOW+timedelta(minutes=11)
+    assert u.view(later)['runner']['state']=='STALE'
+    assert u.view(later)['runner']['observed_at']==NOW.isoformat(timespec='microseconds')
+    assert a.view(later)['runner']['state']=='NOT_OBSERVED'
+
+
+def test_d05_definite_failure_retry_only_notification(env):
+    _,auth,u,a=env;calls=[]
+    def resolve(user):return pairing(auth,user)
+    def send(chat,text):
+        calls.append((chat,text))
+        if len(calls)==1:raise DeliveryRejected('failed')
+    assert not u.deliver('test:1','private Udit',NOW,resolve=resolve,send=send)
+    assert u.view(NOW)['telegram']['deliveries'][0]['state']=='FAILED'
+    reopened=Operations(u.store)
+    assert reopened.deliver('test:1','changed',NOW,resolve=resolve,send=send)
+    assert reopened.deliver('test:1','changed',NOW,resolve=resolve,send=send)
+    assert calls==[('101','private Udit'),('101','private Udit')]
+    assert a.view(NOW)['telegram']['deliveries']==[]
+
+
+def test_d01_changed_pairing_never_moves_pending_delivery(env):
+    _,auth,u,_=env;ctx=TicketJournal(u.store).context();calls=[]
+    def send(chat,text):calls.append(chat);raise DeliveryRejected()
+    resolve=lambda user:pairing(auth,user)
+    assert not u.deliver('test:1','original',NOW,resolve=resolve,send=send)
+    with sqlite3.connect(auth/'users.sqlite3') as db:db.execute("UPDATE users SET chat='303' WHERE id='udit'")
+    assert not u.deliver('test:1','original',NOW,resolve=resolve,send=send)
+    assert calls==['101'] and resolve('udit')=='303'
+    assert u.view(NOW,True)['telegram']['deliveries'][0]['state']=='PAIRING_CHANGED'
+    assert TicketJournal(u.store).context()==ctx
+
+
+def test_ambiguous_and_concurrent_delivery_no_replay(env):
+    _,auth,u,_=env;calls=[];lock=threading.Lock()
+    def send(chat,text):
+        with lock:calls.append(chat)
+        raise DeliveryUnknown()
+    def attempt(_):return Operations(u.store).deliver('test:1','private',NOW,resolve=lambda user:pairing(auth,user),send=send)
+    with ThreadPoolExecutor(max_workers=2) as pool:assert list(pool.map(attempt,range(2)))==[False,False]
+    assert calls==['101'] and u.view(NOW)['telegram']['deliveries'][0]['state']=='UNKNOWN'
+    assert not attempt(0) and calls==['101']
+
+
+def test_t04_messages_and_dry_run_namespace(env):
+    _,auth,u,a=env;calls=[];resolve=lambda user:pairing(auth,user);send=lambda c,t:calls.append((c,t))
+    plan=dict(user='udit',trade_date='2026-12-15',mode='Manual Approval',tickets=[dict(side='SELL',symbol='ABC',quantity=100,limit_price='99.95',state='PREVIEW')])
+    assert u.ticket_message(plan,NOW,resolve=resolve,send=send,dry_run=True)
+    assert 'DRY RUN' in calls[-1][1] and 'no approval or order' in calls[-1][1]
+    assert u.ticket_message(plan,NOW,resolve=resolve,send=send)
+    event=dict(user='udit',symbol='ABC',order_ref='order1',filled=60,remaining=40,timestamp='2026-12-15T15:25:00+05:30',status='PARTIAL',cancel_state='NOT_REQUESTED')
+    cutoff=NOW+timedelta(minutes=15)
+    u.incomplete_sell(event,cutoff,resolve=resolve,send=send)
+    assert 'Filled 60/100' in calls[-1][1] and 'Remaining 40' in calls[-1][1] and 'Cancellation NOT_REQUESTED' in calls[-1][1]
+    with pytest.raises(ValueError):a.incomplete_sell(event,cutoff,resolve=resolve,send=send)
+    with pytest.raises(ValueError):u.incomplete_sell({**event,'remaining':0},cutoff,resolve=resolve,send=send)
+    plan.update(orders=[dict(side='SELL',symbol='ABC',quantity=100,filled=70,state='CANCELLED',cancel_state='CONFIRMED')],accounting=dict(pending_count=1,provisional_fee_symbols=['ABC']))
+    assert u.closing_message(plan,NOW+timedelta(minutes=20),resolve=resolve,send=send)
+    assert 'filled 70/100' in calls[-1][1] and 'Accounting pending: 1' in calls[-1][1]
+    assert all(c=='101' for c,_ in calls)
+
+
+def test_telegram_http_contract_no_secret_echo():
+    token='123:test-token';calls=[]
+    def handler(req):
+        calls.append(req);assert req.method=='POST' and req.url.host=='api.telegram.org'
+        assert json.loads(req.content)['chat_id']=='101'
+        return httpx.Response(200,json={'ok':True,'result':{'chat':{'id':101,'type':'private'}}})
+    TelegramSender(token,httpx.MockTransport(handler))('101','hello')
+    assert len(calls)==1
+    with pytest.raises(DeliveryRejected):TelegramSender(token,httpx.MockTransport(lambda r:httpx.Response(403,json={'ok':False})))('101','hello')
+    with pytest.raises(DeliveryUnknown) as e:TelegramSender(token,httpx.MockTransport(lambda r:httpx.Response(200,json={'ok':True,'result':{'chat':{'id':202,'type':'private'}}})))('101','hello')
+    assert token not in str(e.value)
+
+
+def test_a04_status_local_and_account_isolated(env,monkeypatch):
+    root,auth,u,a=env
+    u.observe(NOW,signal_date='2026-12-14',broker_checked_at=NOW,connected=True,funds={'equity_paise':1234,'secret':'never-echo'},holdings=[{'symbol':'ABC','quantity':28,'personal_quantity':2,'secret':'never-echo'}],history=[],reason='Verified')
+    u.heartbeat(NOW,NOW+timedelta(minutes=1),job='prepare',outcome='OK')
+    def session(req):
+        user=req.headers['cookie'].split('=',1)[1]
+        return httpx.Response(200,json={'authenticated':True,'user':user,'csrf':user+'-csrf'})
+    app=create_app(root,SessionAuth('https://trinity.example.test',transport=httpx.MockTransport(session)),clock=lambda:NOW+timedelta(minutes=2),auth_dir=auth)
+    client=TestClient(app)
+    monkeypatch.setattr('executor.app.test_connection',lambda *_:pytest.fail('UI status called Dhan'))
+    def headers(user):return {'Cookie':'__Host-trinity='+user,'Sec-Fetch-Site':'same-origin'}
+    for _ in range(10):
+        r=client.get(PREFIX+'/status',headers=headers('udit'));assert r.status_code==200
+        o=r.json()['operations'];assert o['runner']['state']=='STALE' and o['telegram']['paired'] is True
+        assert o['observation']['holdings'][0]['quantity']==28 and 'never-echo' not in r.text
+        assert r.json()['live_enabled'] is False
+        assert client.get(PREFIX+'/plan',headers=headers('udit')).status_code==200
+    assert client.get(PREFIX+'/status',headers=headers('aman')).json()['operations']['observation'] is None
+    assert client.get(PREFIX+'/status',headers={'Sec-Fetch-Site':'same-origin'}).status_code==401
+
+
+def test_no_signal_dry_run_and_unpaired(env):
+    _,auth,u,_=env;calls=[];plan=dict(user='udit',trade_date='2026-12-15',mode='Paused',tickets=[])
+    with sqlite3.connect(auth/'users.sqlite3') as db:db.execute("UPDATE users SET chat=NULL WHERE id='udit'")
+    assert not u.ticket_message(plan,NOW,resolve=lambda user:pairing(auth,user),send=lambda *args:calls.append(args),dry_run=True)
+    assert calls==[] and u.view(NOW)['telegram']['deliveries'][0]['state']=='UNPAIRED'
+
+
+def test_pairing_lookup_failure_is_visible_and_retryable(env):
+    _,auth,u,_=env;calls=[]
+    def bad(user):raise sqlite3.OperationalError('locked')
+    assert not u.deliver('test:1','private',NOW,resolve=bad,send=lambda *a:calls.append(a))
+    assert u.view(NOW)['telegram']['deliveries'][0]['state']=='PAIRING_UNAVAILABLE'
+    assert u.deliver('test:1','private',NOW,resolve=lambda user:pairing(auth,user),send=lambda *a:calls.append(a))
+    assert calls==[('101','private')]
+
+
+def test_observation_uses_existing_actual_ledger(env):
+    _,_,u,a=env
+    from types import SimpleNamespace
+    snap={'positions':[dict(symbol='ABC',sector='Auto',quantity=28,basis=3000,bought='2026-12-15')], 'transactions':[dict(date='2026-12-15',type='buy',symbol='ABC',quantity=28,price=100,fees=5)]}
+    portfolio=SimpleNamespace(user='udit',ledger=SimpleNamespace(snapshot=lambda:snap))
+    signal={'signal_date':'2026-12-14','holdings':[{'symbol':'ABC','active_ema':20,'action':'HOLD'},{'symbol':'MODEL','active_ema':30}]}
+    u.observe_account(portfolio,NOW,signal_plan=signal,broker_checked_at=None,connected=None,funds={},personal_quantities={'ABC':2,'YESBANK':2})
+    out=u.view(NOW)['observation'];assert len(out['holdings'])==1 and out['holdings'][0]['symbol']=='ABC'
+    assert out['holdings'][0]['personal_quantity']==2 and out['history'][0]['quantity']==28
+    assert out['personal_holdings']==[{'symbol':'ABC','quantity':2},{'symbol':'YESBANK','quantity':2}]
+    with pytest.raises(ValueError):a.observe_account(portfolio,NOW,signal_plan=signal,broker_checked_at=None,connected=None,funds={},personal_quantities={})
+
+
+def test_t04_real_cutoff_callback_notification_failure_and_retry(env):
+    from test_execution import FakeBroker,ticket,send,SEND,CUT
+    from executor.execution import ExecutionJournal,OfflineExecutor
+    root,auth,u,a=env;j=ExecutionJournal(AccountStore(root,'udit'));b=FakeBroker();clock=[SEND];messages=[]
+    def resolve(user):return pairing(auth,user)
+    def deliver(chat,text):
+        messages.append((chat,text))
+        if len(messages)==1:
+            assert not any(call[0]=='cancel' for call in b.calls)
+            raise DeliveryRejected()
+    def callback(user,event):
+        assert user=='udit';u.incomplete_sell(event,clock[0],resolve=resolve,send=deliver)
+    engine=OfflineExecutor(j,b,callback,lambda:clock[0]);t=ticket(j,'SELL');send(engine,t)
+    corr=j.orders()[0]['correlation'];b.fill(corr,60,'F1');engine.poll();clock[0]=CUT;b.cancel_fail=True
+    engine.cutoff();assert j.orders()[0]['alert_error'] and j.orders()[0]['cancel_state']=='UNKNOWN'
+    engine=OfflineExecutor(ExecutionJournal(AccountStore(root,'udit')),b,callback,lambda:clock[0]);engine.cutoff()
+    assert j.orders()[0]['alert_sent'] and not j.orders()[0]['alert_error']
+    assert len(messages)==2 and messages[0]==messages[1] and messages[0][0]=='101'
+    assert sum(c[0]=='place' for c in b.calls)==sum(c[0]=='cancel' for c in b.calls)==1
+    assert a.view(CUT)['telegram']['deliveries']==[]

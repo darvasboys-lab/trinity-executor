@@ -2,7 +2,7 @@
 
 Independent execution companion for an actual equity portfolio. Manual Approval is the default; Automatic and Paused are saved preferences. CNC delivery first; MTF is a later extension. No paper trading or model portfolio dependency.
 
-**Phase 07 offline source milestone.** Private tickets, offline order lifecycle, verified ownership allocation and actual ledger API accounting tested in isolated databases. See [Phase 07](docs/PHASE_07.md). No live broker mutation adapter, production account writes, scheduler or deployment.
+**Phase 08 offline source milestone.** Royal Gold private executor page, actual-account operations observations and outgoing-only Telegram delivery tracking. See [Phase 08](docs/PHASE_08.md). No live broker mutation adapter, production account writes, installed scheduler or deployment.
 
 ## Local development (Python 3.11)
 

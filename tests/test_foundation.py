@@ -9,7 +9,7 @@ from executor.paths import initialize
 def test_health():
     response = TestClient(app).get('/healthz')
     assert response.status_code == 200
-    assert response.json() == {'service': 'trinity-executor', 'version': '0.7.0', 'status': 'ok', 'phase': '07'}
+    assert response.json() == {'service': 'trinity-executor', 'version': '0.8.0', 'status': 'ok', 'phase': '08'}
 
 
 @pytest.mark.parametrize('path', ['/orders', '/docs', '/openapi.json'])

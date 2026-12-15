@@ -1,0 +1,23 @@
+# Include inside the existing dedicated HTTPS Royal Gold server after staging.
+# Existing /_session, login, auth endpoints and public origin remain unchanged.
+location = /executor { return 302 /executor/; }
+location ^~ /executor/ {
+    auth_request /_session;
+    error_page 401 = @trinity_login;
+    alias @EXECUTOR_WEB_DIR@/;
+    index index.html;
+    add_header Cache-Control "private, no-store" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" always;
+    add_header Referrer-Policy no-referrer always;
+}
+location ^~ /api/trinity-executor/ {
+    auth_request /_session;
+    client_max_body_size 32k;
+    proxy_set_header Host 127.0.0.1:8775;
+    proxy_set_header Authorization "";
+    proxy_set_header X-Trinity-Owner "";
+    proxy_set_header X-Trinity-User "";
+    proxy_cache off;
+    proxy_pass http://127.0.0.1:8775;
+}
