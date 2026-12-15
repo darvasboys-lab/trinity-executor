@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 
 import httpx
 
@@ -241,6 +241,24 @@ def request(method, url, *, headers=None, params=None, body=None, transport=None
         raise DhanError('broker_connection_failed') from None
 
 
+def conservative_cnc_cash_cap(data):
+    """Upper bound, not proof of settled cash or CNC eligibility (paise).
+
+    Require explicit withdrawal, collateral, sale receivable and payout fields.
+    Subtract exclusions even if already reflected: under-sizing is intentional.
+    Missing, ambiguous, negative exclusion or nonfinite data fails closed.
+    """
+    try:
+        if not isinstance(data, dict):return None
+        a=number(data.get('availabelBalance',data.get('availableBalance')))
+        if 'availabelBalance' in data and 'availableBalance' in data and a!=number(data['availableBalance']):return None
+        w,c,r,b=(number(data[k]) for k in ('withdrawableBalance','collateralAmount','receiveableAmount','blockedPayoutAmount'))
+        if min(c,r,b)<0:return None
+        return int((max(Decimal(0),min(w,a-c-r-b))*100).to_integral_value(rounding=ROUND_FLOOR))
+    except (DhanError,KeyError,TypeError,ValueError,ArithmeticError):
+        return None
+
+
 class DhanReader:
     """Fixed broker endpoints; no order submission/modification/cancellation methods."""
     def __init__(self, config, transport=None):
@@ -254,6 +272,9 @@ class DhanReader:
         self._verified = False
 
     def _read(self, method, path, body=None):
+        allowed={('GET','/fundlimit'),('GET','/profile'),('GET','/holdings'),('GET','/positions'),('POST','/marketfeed/ltp'),('POST','/marketfeed/quote')}
+        if (method,path) not in allowed:
+            raise DhanError('read_only_endpoint_required')
         return request(method, API+path, headers={'access-token':self.token, 'client-id':self.client_id},
                        body=body, transport=self.transport)
 
@@ -270,10 +291,31 @@ class DhanReader:
         # actual Trinity equity or assume that it is fully funded CNC cash.
         result = {'available_trading_balance':str(available),
                 'withdrawable_balance':str(number(data['withdrawableBalance'])) if data.get('withdrawableBalance') is not None else None,
-                'collateral_amount':str(number(data['collateralAmount'])) if data.get('collateralAmount') is not None else None}
+                'collateral_amount':str(number(data['collateralAmount'])) if data.get('collateralAmount') is not None else None,
+                'cnc_cash_cap_paise':conservative_cnc_cash_cap(data)}
 
         self._verified = True
         return result
+
+    def read_only_snapshot(self, ids=()):
+        """Account-bound observations, not a normalized ownership proof.
+
+        Never persist or log raw broker records here. Per-component failure is
+        explicit; a cross-account response invalidates the entire observation.
+        """
+        self._verified=False
+        self.verify_identity()
+        out={}
+        calls={'funds':self.funds,'holdings':self.holdings,'positions':self.positions}
+        if ids:calls['quotes']=lambda:self.quote_snapshot(ids)
+        for name,fetch in calls.items():
+            try:
+                value=fetch()
+                out[name]={'value':value,'received_at':datetime.now(timezone.utc).isoformat(),'reason':None}
+            except DhanError as exc:
+                if exc.code=='account_identity_mismatch':raise
+                out[name]={'value':None,'received_at':None,'reason':exc.code}
+        return out
 
     def verify_identity(self):
         if not self._verified:

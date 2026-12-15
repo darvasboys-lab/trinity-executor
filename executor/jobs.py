@@ -365,9 +365,9 @@ class Operations:
                 with self.store._connection() as db:
                     q,v=db.execute('SELECT COALESCE(SUM(quantity),0),COALESCE(SUM(quantity*price_paise),0) FROM fills WHERE user=? AND version=?',(self.user,r['version'])).fetchone()
                 execution={'filled':q,'trade_value_paise':v}
-                if r['side']=='SELL' and not dry_run:
-                    if portfolio is None:continue
-                    execution=portfolio.closing_execution(r) or execution
+                if r['side']=='SELL':
+                    if portfolio is not None:execution=portfolio.closing_execution(r) or execution
+                    elif not dry_run:continue
             self.order_message(r,now,resolve=resolve,send=send,dry_run=dry_run,execution=execution)
 
     def incomplete_sell(self,event,now,*,resolve,send,dry_run=False):
@@ -434,10 +434,10 @@ class Operations:
         text=f'⚠️ <b>Status: Reconciliation Required ({escape(self.user.capitalize())})</b>\n'+'\n'.join(f'{escape(s)} · Executor Owned {owned.get(s,0)} vs Actual Ledger {actual.get(s,0)}' for s in mismatch)+'\nBUY paused / Independently verified SELLs active · '+escape(stamp(now))
         self._record('notice:'+sha256(json.dumps([owned,actual],sort_keys=True).encode()).hexdigest(),'notice',{'text':text},'RECORDED',now)
 
-    def flush_notices(self,now,*,resolve,send):
+    def flush_notices(self,now,*,resolve,send,dry_run=False):
         with self.store._connection() as db:rows=db.execute("SELECT key,body FROM job_runs WHERE user=? AND kind='notice' AND state='RECORDED'",(self.user,)).fetchall()
         for key,body in rows:
-            if self.deliver('delivery:'+key,json.loads(body)['text'],now,resolve=resolve,send=send,html=True):
+            if self.deliver(('dry:' if dry_run else '')+'delivery:'+key,self._header(json.loads(body)['text'],dry_run),now,resolve=resolve,send=send,html=True):
                 with self.store._connection() as db:db.execute("UPDATE job_runs SET state='SENT' WHERE user=? AND key=?",(self.user,key))
 
 
@@ -668,6 +668,19 @@ def rehearsal_tick(root, sessions, *, clock, scenarios, resolve=None, send=None,
             return result('FAILED','Rehearsal step unavailable')
     with ThreadPoolExecutor(max_workers=2) as pool:return list(pool.map(run,('udit','aman')))
 
+def cap_reviewed_cash(eligible, reader):
+    """Intersect reviewed cash with a fresh broker cap; never infer ownership."""
+    out=dict(eligible)
+    try:
+        cap=reader.funds()['cnc_cash_cap_paise']
+    except (DhanError,KeyError,TypeError) as exc:
+        if isinstance(exc,DhanError) and exc.code=='account_identity_mismatch':raise
+        cap=None
+    reviewed=out.get('eligible_broker_cash_paise')
+    out['eligible_broker_cash_paise']=min(reviewed,cap) if type(reviewed) is int and type(cap) is int and min(reviewed,cap)>=0 else None
+    return out
+
+
 def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None, maintain=None, resolve=None, send=None):
     """Pre-live scheduled command path. No place/modify/cancel adapter exists.
 
@@ -676,17 +689,17 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
     eligible/manual-approved counts without claiming or sending any order.
     Existing pending order evidence remains visible, never falsely cancelled.
     """
-    from .execution import ExecutionJournal, OPEN
+    from .execution import ExecutionJournal, OPEN, phase10_authorization
     root=store.db.parent.parent.parent
     if (root/'DRY_RUN').exists() or root.parent.name=='rehearsal':raise ValueError('Production job cannot use rehearsal runtime')
     now=clock().astimezone(IST);day=now.date().isoformat();t=now.time()
     ops=Operations(store);journal=ExecutionJournal(store)
-    outcome='FAILED';reason='Unavailable';result={}
+    outcome='FAILED';reason='Unavailable';result={'live_authorization':phase10_authorization(store)}
     try:
         if job=='prepare':
             if day not in sessions or not time(15,10)<=t<time(15,20) or prepare is None:raise ValueError('No verified preparation window/evidence')
             view=prepare(store);result['tickets']=len(view['tickets'])
-            if send is not None:ops.ticket_message(view,clock(),resolve=resolve,send=send)
+            if send is not None:ops.ticket_message(view,clock(),resolve=resolve,send=send,dry_run=True)
             outcome,reason='OK','Prepared private preview; live locked'
         elif job=='execute':
             if day not in sessions or not time(15,20)<=t<time(15,25):raise ValueError('No verified execution window')
@@ -701,7 +714,7 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
             if reconcile is None or (t<time(15,30) and not any(r['trade_date']<day for r in journal.orders())):raise ValueError('No reconciliation window/evidence')
             result.update(reconcile(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') else 'OK'
             reason='Confirmed local accounting only; no broker replay'
-            if send is not None:ops.closing_message(journal.view(clock()),clock(),resolve=resolve,send=send)
+            if send is not None:ops.closing_message(journal.view(clock()),clock(),resolve=resolve,send=send,dry_run=True)
         elif job=='maintenance':
             if not time(17)<=t<time(18) or maintain is None:raise ValueError('No maintenance window/evidence')
             result.update(maintain(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') or result.get('token_error') else 'OK';reason='Read-only/token maintenance; no orders'
@@ -711,7 +724,7 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
         outcome='FAILED';reason='Verified job inputs or private operation unavailable'
     at=clock()
     if send is not None:
-        try:ops.flush_notices(at,resolve=resolve,send=send);ops.order_notices(journal,at,resolve=resolve,send=send)
+        try:ops.flush_notices(at,resolve=resolve,send=send,dry_run=True);ops.order_notices(journal,at,resolve=resolve,send=send,dry_run=True)
         except Exception:pass  # notification failure is independent of job status
     ops.heartbeat(at,at+timedelta(minutes=2),job=job,outcome=outcome)
     return {'user':journal.user,'job':job,'outcome':outcome,'reason':reason,'live_enabled':False,'real_order_mutations':0,**result}
@@ -780,7 +793,10 @@ def production_cli(args):
                 reader.verify_identity()
                 snap=p.ledger.snapshot();own=p.ownership(snap)
                 Operations(store).ownership_notice(own['owned'],{r['symbol']:r['quantity'] for r in snap['positions']},now)
-                return p.eligibility(**data['eligibility'])
+                eligible=cap_reviewed_cash(p.eligibility(**data['eligibility']),reader)
+                if not 0<=(clock()-at).total_seconds()<=5:
+                    raise ValueError('Reviewed evidence expired during broker read')
+                return eligible
             return prepare_dhan_current(p,args.active_app,args.accounts,master=master,eligibility=eligibility,
                 fee_reserve=cnc_fee_estimate,max_quote_age_seconds=5,trade_timezone=args.trade_timezone,clock=clock)
     else:prepare=None
@@ -791,7 +807,7 @@ def production_cli(args):
         if args.trade_timezone is None:raise ValueError('Verified trade timezone required')
         result=p.sync_confirmed(data.get('fee_evidence',{}),trade_timezone=args.trade_timezone)
         if send is not None:
-            try:Operations(store).order_notices(p,clock(),resolve=resolve,send=send,portfolio=p)
+            try:Operations(store).order_notices(p,clock(),resolve=resolve,send=send,portfolio=p,dry_run=True)
             except Exception:pass
         return result
     def maintain(store):
@@ -826,7 +842,7 @@ def production_cli(args):
         for result in results:
             health=result.pop('_health',None)
             if health is not None:
-                try:Operations(AccountStore(args.root,result['user'])).health_message(clock(),evidence=health,sessions=sessions,master_ok=master_ok,resolve=resolve,send=send)
+                try:Operations(AccountStore(args.root,result['user'])).health_message(clock(),evidence=health,sessions=sessions,master_ok=master_ok,resolve=resolve,send=send,dry_run=True)
                 except Exception:pass
     # Omit execution references and private details from scheduler logs.
     print(json.dumps([{k:v for k,v in r.items() if k not in ('pending','pending_evidence','_health')} for r in results],sort_keys=True))

@@ -1,0 +1,17 @@
+# Pre-staging Commit B — visible scope only
+
+The supplied specification ends midway through the first fund-limit bullet. This commit implements the visible read-only funds/portfolio/quote scope and account-bound Phase 09 lock. It deliberately does not implement an unspecified live mutation adapter, activation flow, or deploy pack. Complete those requirements only after the missing text is supplied and reviewed. No production access, deployment, real orders, or actual Telegram delivery occurred.
+
+## Conservative read-only evidence
+
+DhanReader admits only the exact fund/profile/holdings/positions GET paths and the two existing market-feed POST reads. Order submission, modification, cancellation, position conversion and alternative paths cannot reach transport through this reader. The account route, token and account identity remain bound as before. The snapshot helper collects independent timestamped fund, holding, position and optional full-quote evidence; errors stay unknown, foreign identity aborts the snapshot, and raw holdings/positions are not automatically persisted or interpreted as strategy ownership.
+
+The fund-limit cash cap uses the lesser of withdrawable balance and available balance less explicit collateral, delivery-sale receivables and blocked payouts, floors to paise, and clamps negative results to zero. Missing/invalid/ambiguous exclusion evidence yields unknown rather than cash. The formula intentionally under-sizes if exclusions are already reflected in available balance. It is a conservative ceiling, NOT a broker-confirmed settled CNC cash figure. Dhan field definitions: https://dhanhq.co/docs/v1/funds/ and https://dhanhq.co/docs/DhanHQ-py/api/_funds/ . Exact v2 response and semantics require real read-only staging verification. The production preview collector intersects this ceiling with independently reviewed eligible CNC cash and keeps all ownership/commitment checks; missing cash evidence disables BUY sizing rather than converting generic buying power to delivery cash. Cash errors do not erase separately verified SELL quantities, but account identity errors abort preparation. Reviewed evidence must still be fresh after the broker read.
+
+## Phase 09 lock
+
+The per-account private `phase10.authorization.local.json` is inspected for owner permissions, account alias, client identity, explicit approval, phase and a full release SHA. Its presence is only unreviewed evidence, never an activation switch. Neither this commit nor the UI creates it. Phase 09 always reports `enabled=false`; even a well-formed file cannot enable mutation. Execute/cutoff retain their existing hard-lock responses; no live order adapter is added. Future Phase 10 work must bind approval to the exact separately reviewed release. Pre-live scheduler cards and private settings/ownership notices are marked DRY RUN. This does not authorize production jobs or actual Telegram sends.
+
+## Verification
+
+303 tests passed (291 Commit A baseline plus 12 new), zero failures or skips; node UI fixture, compileall, original signal parity and HTTP smoke passed on Python 3.13.5. MockTransport only. Preserve all existing dashboard files and 12 runtime modules. Actual VM, route/whitelist, broker schemas, market-order eligibility, official calendar, settlement semantics, private delivery and all staging acceptance evidence remain pending. No numerical readiness claim from test counts.

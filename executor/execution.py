@@ -15,6 +15,34 @@ OPEN = ('CLAIMED', 'UNKNOWN', 'ACK', 'PARTIAL', 'CANCEL_PENDING')
 FINAL = ('FILLED', 'CANCELLED', 'EXPIRED', 'REJECTED')
 
 
+def phase10_authorization(store):
+    """Per-account operator authorization evidence; Phase 09 is hard locked.
+
+    The file is never created by this release and cannot enable transmission.
+    A later reviewed Phase 10 release must bind approval to its exact release.
+    """
+    from .account_store import _check_file
+    from .dhan import credentials,account_route
+    path=store.db.parent/'phase10.authorization.local.json'
+    evidence='ABSENT'
+    if path.exists() or path.is_symlink():
+        evidence='INVALID'
+        try:
+            _check_file(path)
+            if path.stat().st_size>4096:raise ValueError('Invalid authorization')
+            data=json.loads(path.read_text())
+            cfg=credentials(store);route=account_route(store);route.check_identity(cfg)
+            if (set(data)=={'phase','user','client_id','release_sha','approved'}
+                    and data['phase']==10 and data['user']==store.db.parent.name
+                    and data['client_id']==cfg['client_id'] and data['approved'] is True
+                    and isinstance(data['release_sha'],str) and len(data['release_sha'])==40
+                    and all(c in '0123456789abcdef' for c in data['release_sha'])):
+                evidence='PRESENT_UNREVIEWED'
+        except Exception:
+            pass  # no secrets or operator paths in status
+    return {'enabled':False,'phase':9,'authorization_evidence':evidence,'reason':'PHASE_09_HARD_LOCK'}
+
+
 def payload(ticket, correlation, client_id, tick):
     if ticket['product'] != 'CNC' or ticket['side'] not in ('BUY','SELL'):
         raise ValueError('CNC only')

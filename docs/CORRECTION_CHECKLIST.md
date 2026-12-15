@@ -88,3 +88,7 @@ Baseline `79a5849`; see [PHASE_09_COMPLETION.md](PHASE_09_COMPLETION.md). Full e
 ### Pre-staging Commit A
 
 See [PRESTAGING_COMMIT_A.md](PRESTAGING_COMMIT_A.md). BUY +2% LIMIT with tick/circuit handling, SELL MARKET, private HTML cards and UI. 291 Python tests passed, zero failures/skips, UI fixture, original signal, compileall and HTTP smoke passed. Offline only; Phase 10 locked and all 30 release acceptances pending.
+
+### Pre-staging Commit B — visible scope only
+
+See [PRESTAGING_COMMIT_B.md](PRESTAGING_COMMIT_B.md). Read-only cash cap, account-bound snapshots, endpoint allowlist, and per-account authorization evidence with unconditional Phase 09 lock. 303 tests passed, UI fixture, compileall, original parity and HTTP smoke passed. The supplied specification was truncated; live adapter/deploy pack remain pending. No real orders or production deployment.

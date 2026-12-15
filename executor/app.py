@@ -104,7 +104,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
             # Operator opt-in only; no external notification in a default or
             # verification app. A delivery failure never rolls back settings.
             if auth_dir and os.environ.get('TRINITY_EXECUTOR_SEND_PRIVATE')=='1':
-                ops.flush_notices(clock(),resolve=lambda user:pairing(auth_dir,user),send=TelegramSender(os.environ.get('TRINITY_TELEGRAM_TOKEN','')))
+                ops.flush_notices(clock(),resolve=lambda user:pairing(auth_dir,user),send=TelegramSender(os.environ.get('TRINITY_TELEGRAM_TOKEN','')),dry_run=True)
         except Exception:pass
 
     @app.get('/healthz')
