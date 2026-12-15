@@ -871,7 +871,7 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
             if reconcile is None or (t<time(15,30) and not any(r['trade_date']<day for r in journal.orders())):raise ValueError('No reconciliation window/evidence')
             result.update(reconcile(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') or result.get('unresolved_orders') or result.get('book_unavailable') else 'OK'
             reason='Confirmed local accounting only; no broker replay'
-            if send is not None:ops.closing_message(journal.view(clock()),clock(),resolve=resolve,send=send,dry_run=True)
+            if send is not None:ops.closing_message(journal.view(clock()),clock(),resolve=resolve,send=send,dry_run=not enabled)
         elif job=='maintenance':
             if not time(17)<=t<time(18) or maintain is None:raise ValueError('No maintenance window/evidence')
             result.update(maintain(store));outcome='FAILED' if result.get('pending') or result.get('pending_evidence') or result.get('token_error') or result.get('unresolved_orders') or result.get('book_unavailable') else 'OK';reason='Read-only/token maintenance; no orders'
@@ -881,7 +881,7 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
         outcome='FAILED';reason='Verified job inputs or private operation unavailable'
     at=clock()
     if send is not None:
-        try:ops.flush_notices(at,resolve=resolve,send=send,dry_run=True);ops.order_notices(journal,at,resolve=resolve,send=send,dry_run=True)
+        try:ops.flush_notices(at,resolve=resolve,send=send,dry_run=not enabled);ops.order_notices(journal,at,resolve=resolve,send=send,dry_run=not enabled)
         except Exception:pass  # notification failure is independent of job status
     ops.heartbeat(at,at+timedelta(minutes=2),job=job,outcome=outcome)
     # Never claim zero mutations for an entered live transport path whose
@@ -975,6 +975,8 @@ def production_cli(args):
                          max_quote_age_seconds=5,trade_timezone=args.trade_timezone,clock=clock)
         return authorized_cnc_job(p,adapter,job,clock=clock,sessions=sessions,load_current=lambda u,d:load_plan(args.active_app,args.accounts,u,d),collect_inputs=collect,resolve=resolve,send=send)
     def reconcile(store):
+        from .execution import phase10_authorization
+        enabled=phase10_authorization(store)['enabled']
         p=portfolio(store);data=evidence(store,required=False)
         if data.get('reports'):
             for item in data['reports']:p.reconcile(item['version'],item['report'])
@@ -986,7 +988,7 @@ def production_cli(args):
                 result=p.sync_confirmed({},trade_timezone=args.trade_timezone);result['unresolved_orders']=sum(r['state'] in ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING') for r in p.orders());result['book_unavailable']=True
         else:result=p.sync_confirmed(data.get('fee_evidence',{}),trade_timezone=args.trade_timezone)
         if send is not None:
-            try:Operations(store).order_notices(p,clock(),resolve=resolve,send=send,portfolio=p,dry_run=True)
+            try:Operations(store).order_notices(p,clock(),resolve=resolve,send=send,portfolio=p,dry_run=not enabled)
             except Exception:pass
         return result
     def maintain(store):

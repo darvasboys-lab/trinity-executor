@@ -210,7 +210,7 @@ def test_timer_and_service_templates(job,when):
     root=Path(__file__).resolve().parents[1]/'deploy';name='trinity-executor-'+job
     timer=(root/(name+'.timer.example')).read_text();service=(root/(name+'.service.example')).read_text()
     exp=next(x.split('=',1)[1] for x in timer.splitlines() if x.startswith('OnCalendar='))
-    assert exp==('*-*-*' if job=='backup' else 'Mon..Fri *-*-*')+' '+when+' Asia/Kolkata'
+    assert exp==('*-*-*' if job in ('backup','maintenance') else 'Mon..Fri *-*-*')+' '+when+' Asia/Kolkata'
     assert 'Persistent=false' in timer and 'AccuracySec=1s' in timer and 'Unit='+name+'.service' in timer
     subprocess.run(['systemd-analyze','calendar',exp],check=True,capture_output=True)
     assert 'User=@USER@' in service and 'UMask=0077' in service and 'NoNewPrivileges=true' in service
