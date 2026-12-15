@@ -31,3 +31,14 @@ The actual deployment specification and account configuration are maintained pri
 The workflow detects SHA-1/SHA-256 from its event commit and verifies the exact fetched revision. Full regression uses three reference files pinned to the original dashboard checkpoint; if the dashboard is private, set the repository Actions secret `TRINITY_REFERENCE_TOKEN` to a read-only token scoped to that dashboard. Do not copy the reference source or credentials into this repository. Missing reference files or any skipped pytest case prevent release acceptance.
 
 The WebUI service requires the reviewed active app and accounts paths in the service template. Starting holdings are read-only broker observations, re-fetched at confirmation; no ledger trades are synthesized. A nonempty strategy allocation must match existing actual Trinity ledger quantities. Record missing actual trade history in Trinity first, then fetch again. Ambiguous/non-NSE holdings, open position exposure or mismatched quantities fail closed. MTF is offline preview only; explicit trusted MTF scrip eligibility/margin, cash and fee evidence are required and full notional is reserved. No live MTF transport or authorization is provided. Both source release constants remain None.
+
+## Production frontend synchronization (required on every update)
+
+Nginx serves the three Executor frontend files from its configured `/executor/` static alias (on the existing production VM: `/var/www/trinity-executor/`), **not** directly from the Git checkout. A Git checkout or Python restart alone leaves the website stale. After installing a CI-reviewed revision, and before completing the release or re-authorizing LIVE, run from the Executor app checkout:
+
+```sh
+bash scripts/sync_executor_web.sh --apply "$(git rev-parse HEAD)"
+bash scripts/sync_executor_web.sh --check "$(git rev-parse HEAD)"
+```
+
+Use the full reviewed SHA, not an unreviewed branch head. The helper checks the clean checkout, discovers the effective Nginx alias, backs up the old files under `/var/backups`, publishes CSS/JS before HTML, and verifies exact byte equality. It fails on ambiguous aliases or unsafe paths and does not change Nginx configuration, restart services, change timers or touch account approval markers. Existing release-identity and account authorization procedures still apply independently. No automatic Git pull or live authorization is performed. A deployment is incomplete if the frontend check fails.
