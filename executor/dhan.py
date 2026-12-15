@@ -2,14 +2,21 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
+import re
 import json
 import logging
 import struct
 import time
+from dataclasses import dataclass
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 import httpx
+
+from .account_store import _check_file
+from .paths import private_directory
 
 API = 'https://api.dhan.co/v2'
 AUTH = 'https://auth.dhan.co/app/generateAccessToken'
@@ -21,9 +28,140 @@ for name in ('httpx', 'httpcore'):
 
 
 class DhanError(Exception):
-    def __init__(self, code):
+    def __init__(self, code, *, broker_code=None, broker_message=None, evidence=None):
         self.code = code
+        self.broker_code = broker_code
+        self.broker_message = broker_message
+        self.evidence = dict(evidence or {})
         super().__init__(code)
+
+    def details(self):
+        return {'reason':self.code, 'broker_code':self.broker_code,
+                'broker_message':self.broker_message, **self.evidence}
+
+
+IP_CHECK = 'https://api.ipify.org'
+USERS = ('udit', 'aman')
+
+
+@dataclass(frozen=True, repr=False)
+class AccountRoute:
+    # This is operator configuration, not a browser field or a credential override.
+    user: str
+    mode: str
+    expected_ip: str
+    client_id: str
+    local_address: str | None = None
+    proxy: str | None = None
+
+    @classmethod
+    def parse(cls, user, data):
+        try:
+            if user not in USERS or not isinstance(data, dict):
+                raise ValueError
+            if set(data) - {'mode','expected_ip','client_id','local_address','proxy'}:
+                raise ValueError
+            mode, client_id = data['mode'], data['client_id']
+            expected = ipaddress.IPv4Address(data['expected_ip'])
+            if not expected.is_global or not isinstance(client_id, str) or not re.fullmatch(r'[0-9]{1,32}', client_id):
+                raise ValueError
+            local, proxy = data.get('local_address'), data.get('proxy')
+            if mode == 'direct':
+                if user != 'udit' or local is not None or proxy is not None:
+                    raise ValueError
+            elif mode == 'bind':
+                addr = ipaddress.IPv4Address(local)
+                if not any(addr in ipaddress.IPv4Network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')) or proxy is not None:
+                    raise ValueError
+                local = str(addr)
+            elif mode == 'https_proxy':
+                u = urlsplit(proxy)
+                if local is not None or u.scheme != 'https' or not u.hostname or not u.port or u.username or u.password or u.path or u.query or u.fragment:
+                    raise ValueError
+            else:
+                raise ValueError
+            return cls(user,mode,str(expected),client_id,local,proxy)
+        except (ValueError,TypeError,KeyError,AttributeError):
+            raise DhanError('invalid_account_route') from None
+
+    def transport(self):
+        # Fresh transport for each bounded call; no environment or direct fallback.
+        return httpx.HTTPTransport(verify=True, trust_env=False, retries=0,
+                                   local_address=self.local_address, proxy=self.proxy)
+
+    def check_identity(self, config):
+        if config.get('client_id') != self.client_id:
+            raise DhanError('configured_account_identity_mismatch')
+
+    def observation(self):
+        result = {'intended_egress':self.expected_ip,'observed_egress':None,
+                  'egress_checked_at':datetime.now(timezone.utc).isoformat(),
+                  'broker_ip_registration_verified':None,'funds_identity_verified':None}
+        try:
+            with httpx.Client(transport=self.transport(), trust_env=False, follow_redirects=False, timeout=5) as client:
+                r = client.get(IP_CHECK)  # deliberately no Dhan headers or parameters
+                r.raise_for_status()
+            result['observed_egress'] = str(ipaddress.IPv4Address(r.text.strip()))
+        except (httpx.HTTPError, ValueError, OSError):
+            raise DhanError('egress_observation_failed',evidence=result) from None
+        if result['observed_egress'] != self.expected_ip:
+            raise DhanError('egress_mismatch',evidence=result)
+        return result
+
+
+def account_route(store):
+    def load(user):
+        path = store.db.parent.parent / user / 'route.local.json'
+        if not path.parent.is_dir():
+            raise FileNotFoundError
+        private_directory(path.parent)
+        _check_file(path)
+        return AccountRoute.parse(user,json.loads(path.read_text(encoding='utf8')))
+    user = store.db.parent.name
+    try:
+        route = load(user)
+    except (OSError, ValueError, TypeError):
+        raise DhanError('account_route_unavailable') from None
+    other = 'aman' if user=='udit' else 'udit'
+    try:
+        peer = load(other)
+    except (OSError, ValueError, TypeError, DhanError):
+        peer = None  # a broken/unprovisioned peer is not this account's failure
+    if peer and (peer.expected_ip==route.expected_ip or peer.client_id==route.client_id):
+        raise DhanError('account_routes_not_distinct')
+    return route
+
+
+def routed(store, config, transport):
+    route = account_route(store) if transport is None else transport
+    if isinstance(route,AccountRoute):
+        if route.user != store.db.parent.name:
+            raise DhanError('account_route_identity_mismatch')
+        route.check_identity(config)
+    return route
+
+
+def safe_broker_error(data, headers, params):
+    if not isinstance(data,dict):
+        return {}
+    code = data.get('errorCode')
+    code = str(code) if code is not None else ''
+    if not re.fullmatch(r'(?:[A-Z]{1,8}-[0-9]{1,6}|[0-9]{3,6})',code) or code in list((headers or {}).values())+list((params or {}).values()):
+        code = None
+    msg = data.get('errorMessage',data.get('message'))
+    if isinstance(msg,str):
+        # Preserve diagnostic prose, never credential values, URLs, headers or TOTP.
+        for v in list((headers or {}).values())+list((params or {}).values()):
+            if isinstance(v,str) and v:
+                msg = msg.replace(v,'[redacted]')
+        if re.search(r'https?://|authorization|access.token|api.secret|\btotp\s*[:=]|\bpin\s*[:=]|cookie',msg,re.I):
+            msg = '[redacted broker message]'
+        else:
+            msg = re.sub(r'[A-Za-z0-9_+/=.-]{16,}|\b[0-9]{6,}\b','[redacted]',msg)
+            msg = ' '.join(msg.split())[:240]
+    else:
+        msg = None
+    return {'broker_code':code,'broker_message':msg}
 
 
 def totp(secret, now=None):
@@ -63,28 +201,39 @@ def number(value):
 
 
 def request(method, url, *, headers=None, params=None, body=None, transport=None):
+    if transport is None:
+        raise DhanError('account_route_unavailable')
     try:
-        with httpx.Client(timeout=10, trust_env=False, follow_redirects=False, transport=transport) as client:
+        selected = transport.transport() if isinstance(transport,AccountRoute) else transport
+        with httpx.Client(timeout=10, trust_env=False, follow_redirects=False, transport=selected) as client:
             r = client.request(method, url, headers=headers, params=params, json=body)
+        try:
+            data = r.json()
+        except ValueError:
+            data = None
+        details = safe_broker_error(data,headers,params)
         if r.status_code == 429:
-            raise DhanError('rate_limited')
+            raise DhanError('rate_limited',**details)
         if r.status_code in (401, 403):
-            raise DhanError('authentication_or_permission_failed')
+            raise DhanError('authentication_or_permission_failed',**details)
         if r.status_code >= 500:
-            raise DhanError('broker_unavailable')
+            raise DhanError('broker_unavailable',**details)
         if r.status_code != 200:
-            raise DhanError('broker_request_rejected')
-        data = r.json()
+            raise DhanError('broker_request_rejected',**details)
         if isinstance(data, dict) and (str(data.get('status', '')).lower() in ('failure','failed','error') or data.get('errorCode') or data.get('errorType')):
-            raise DhanError('broker_request_rejected')
+            raise DhanError('broker_request_rejected',**details)
+        if data is None:
+            raise DhanError('unexpected_broker_response')
         return data
-    except (httpx.HTTPError, ValueError, TypeError):
+    except (httpx.HTTPError, ValueError, TypeError, OSError):
         raise DhanError('broker_connection_failed') from None
 
 
 class DhanReader:
     """Fixed broker endpoints; no order submission/modification/cancellation methods."""
     def __init__(self, config, transport=None):
+        if isinstance(transport,AccountRoute):
+            transport.check_identity(config)
         self.client_id = config['client_id']
         self.token = config.get('access_token')
         self.transport = transport
@@ -160,6 +309,8 @@ class DhanReader:
 
 def obtain_token(config, transport=None, *, now=None):
     """One token operation per call; no automatic retry of uncertain auth requests."""
+    if isinstance(transport,AccountRoute):
+        transport.check_identity(config)
     client_id = config['client_id']
     if config.get('pin') and config.get('totp_secret'):
         data = request('POST', AUTH, params={'dhanClientId':client_id,'pin':config['pin'],
@@ -181,25 +332,46 @@ def obtain_token(config, transport=None, *, now=None):
     return result
 
 
-def refresh_token(store, transport=None):
-    """Serialize credential changes with setup; preserve unrelated account data."""
+def refresh_token(store, transport=None, *, observe=True):
+    """Serialize renewal per account; never use the peer's token or route."""
     with store.credential_lock():
         old = credentials(store)
-        new = obtain_token(old,transport)
-        # Save newly issued token even if a transient funds request fails later.
-        # When a token response contains a client ID it is checked above.
-        store.save_credentials(json.dumps(new).encode())
-        DhanReader(new,transport).funds()
-        return {'connected':True,'expiry_time':new.get('expiry_time')}
+        route = routed(store,old,transport)
+        evidence = route.observation() if observe and isinstance(route,AccountRoute) else {}
+        try:
+            new = obtain_token(old,route)
+            # A newly issued token must survive a transient funds failure.
+            store.save_credentials(json.dumps(new).encode())
+            evidence['token_issued'] = True
+            DhanReader(new,route).funds()
+            evidence['funds_identity_verified'] = True
+            return {'connected':True,'expiry_time':new.get('expiry_time'),**evidence}
+        except DhanError as exc:
+            exc.evidence.update(evidence)
+            raise
+
+
+def reader_for_account(store, transport=None):
+    config = credentials(store)
+    return DhanReader(config,routed(store,config,transport))
 
 
 def test_connection(store,transport=None):
     config = credentials(store)
-    if not config.get('access_token'):
-        refresh_token(store,transport)
-        config = credentials(store)
-    reader = DhanReader(config,transport)
-    funds = reader.funds()
-    holdings = reader.holdings()
-    return {'connected':True,'checked_at':datetime.now(timezone.utc).isoformat(),'funds':funds,'holding_count':len(holdings),
-            'expiry_time':config.get('expiry_time')}
+    route = routed(store,config,transport)
+    evidence = route.observation() if isinstance(route,AccountRoute) else {}
+    try:
+        if not config.get('access_token'):
+            refresh_token(store,route,observe=False)
+            config = credentials(store)
+        reader = DhanReader(config,route)
+        funds = reader.funds()
+        evidence['funds_identity_verified'] = True
+        holdings = reader.holdings()
+        return {'connected':True,'checked_at':datetime.now(timezone.utc).isoformat(),'funds':funds,
+                'holding_count':len(holdings),'expiry_time':config.get('expiry_time'),**evidence}
+    except DhanError as exc:
+        if exc.code=='account_identity_mismatch':
+            evidence['funds_identity_verified']=False
+        exc.evidence.update({k:v for k,v in evidence.items() if v is not None or k not in exc.evidence})
+        raise

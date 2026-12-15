@@ -111,7 +111,7 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None):
         try:
             return {'user': user, **test_connection(store)}
         except DhanError as exc:
-            return JSONResponse({'user': user, 'connected': False, 'reason': exc.code}, status_code=503)
+            return JSONResponse({'user': user, 'connected': False, **exc.details()}, status_code=503)
         except Exception:
             return JSONResponse({'user': user, 'connected': False, 'reason': 'private_settings_unavailable'}, status_code=503)
 

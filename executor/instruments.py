@@ -4,7 +4,7 @@ import io
 import os
 import tempfile
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 
 import httpx
@@ -51,6 +51,30 @@ def resolve(master, symbol):
     if len(candidates)!=1:
         raise ValueError('Unknown or ambiguous NSE EQ symbol')
     return next(iter(candidates))
+
+
+def tick_price(value, tick_size, side):
+    """Round marketable limit outward using the actual tick, not decimal places."""
+    try:
+        price,tick = Decimal(str(value)),Decimal(str(tick_size))
+    except (InvalidOperation,ValueError,TypeError):
+        raise ValueError('Invalid limit price or tick') from None
+    if not price.is_finite() or not tick.is_finite() or price<=0 or tick<=0 or side not in ('BUY','SELL'):
+        raise ValueError('Invalid limit price or tick')
+    rounded=(price/tick).to_integral_value(rounding=ROUND_CEILING if side=='BUY' else ROUND_FLOOR)*tick
+    if rounded<=0:
+        raise ValueError('Limit price rounds to zero')
+    return format(rounded,'f')
+
+
+def validate_tick_price(value, tick_size):
+    try:
+        price,tick = Decimal(str(value)),Decimal(str(tick_size))
+    except (InvalidOperation,ValueError,TypeError):
+        raise ValueError('Invalid limit price or tick') from None
+    if not price.is_finite() or not tick.is_finite() or price<=0 or tick<=0 or price%tick!=0:
+        raise ValueError('Invalid off-grid limit price')
+    return format(price,'f')
 
 
 def load_master(path):
