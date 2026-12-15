@@ -187,3 +187,60 @@ def test_t04_real_cutoff_callback_notification_failure_and_retry(env):
     assert messages[1][1].startswith(messages[0][1]) and 'Latest confirmed:' in messages[1][1]
     assert sum(c[0]=='place' for c in b.calls)==sum(c[0]=='cancel' for c in b.calls)==1
     assert a.view(CUT)['telegram']['deliveries']==[]
+
+@pytest.mark.parametrize('kind',['group','supergroup'])
+def test_negative_group_delivery(env,monkeypatch,kind):
+    _,auth,u,_=env
+    group='-1001234567890'
+    monkeypatch.setenv('TRINITY_EXECUTOR_CHAT_ID_UDIT',group)
+    calls=[]
+    def handler(req):
+        body=json.loads(req.content)
+        calls.append(body)
+        assert body['chat_id']==group
+        return httpx.Response(200,json={'ok':True,'result':{'chat':{'id':int(group),'type':kind}}})
+    sender=TelegramSender('123:fixture',httpx.MockTransport(handler))
+    assert pairing(auth,'udit')==group
+    assert u.deliver('group:1','group test',NOW,resolve=lambda user:pairing(auth,user),send=sender)
+    assert len(calls)==1
+    assert u.view(NOW)['telegram']['deliveries'][0]['state']=='SENT'
+
+
+def test_group_override_precedence_registered_only_and_no_fallback(env,monkeypatch):
+    _,auth,u,_=env
+    monkeypatch.setenv('TRINITY_EXECUTOR_CHAT_ID','-100111')
+    monkeypatch.setenv('TRINITY_EXECUTOR_CHAT_ID_UDIT','-100222')
+    assert pairing(auth,'udit')=='-100222' and pairing(auth,'aman')=='-100111'
+    with sqlite3.connect(auth/'users.sqlite3') as db:
+        db.execute("UPDATE users SET pw=NULL WHERE id='aman'")
+    assert pairing(auth,'aman') is None
+    monkeypatch.setenv('TRINITY_EXECUTOR_CHAT_ID_UDIT','invalid')
+    with pytest.raises(ValueError):pairing(auth,'udit')
+    calls=[]
+    assert not u.deliver('group:invalid','not a DM',NOW,resolve=lambda user:pairing(auth,user),send=lambda *a:calls.append(a))
+    assert calls==[]
+
+
+def test_negative_database_pairing_and_group_type_validation(env):
+    _,auth,u,_=env
+    group='-100333'
+    with sqlite3.connect(auth/'users.sqlite3') as db:
+        db.execute("UPDATE users SET chat=? WHERE id='udit'",(group,))
+    assert pairing(auth,'udit')==group
+    for chat in ({'id':int(group),'type':'channel'},{'id':-100444,'type':'supergroup'},{'id':int(group),'type':'private'}):
+        with pytest.raises(DeliveryUnknown):
+            TelegramSender('123:fixture',httpx.MockTransport(lambda r:httpx.Response(200,json={'ok':True,'result':{'chat':chat}})))(group,'test')
+
+
+def test_group_override_does_not_redirect_pending_dm(env,monkeypatch):
+    _,auth,u,_=env
+    resolve=lambda user:pairing(auth,user)
+    calls=[]
+    def reject(chat,text):
+        calls.append(chat)
+        raise DeliveryRejected()
+    assert not u.deliver('group:pending','original',NOW,resolve=resolve,send=reject)
+    monkeypatch.setenv('TRINITY_EXECUTOR_CHAT_ID_UDIT','-100555')
+    assert not u.deliver('group:pending','original',NOW,resolve=resolve,send=reject)
+    assert calls==['101']
+    assert u.view(NOW)['telegram']['deliveries'][0]['state']=='PAIRING_CHANGED'

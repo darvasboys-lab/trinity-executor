@@ -67,8 +67,17 @@ from .paths import private_directory
 from .tickets import IST, aware
 
 
+CHAT_ID = re.compile(r'-?[1-9][0-9]{0,19}')
+
+
 def pairing(auth_dir, user):
-    """Read the existing registered private pairing, never a browser chat ID."""
+    """Registered account pairing or explicit operator group override.
+
+    Per-user override takes precedence over the shared override. An invalid
+    configured override fails closed instead of falling back to a DM. Only a
+    registered account can use the override; never read a browser chat ID.
+    """
+    import os
     if user not in ('udit', 'aman'):
         raise ValueError('Unknown account')
     path = Path(auth_dir).absolute() / 'users.sqlite3'
@@ -82,8 +91,15 @@ def pairing(auth_dir, user):
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=3)) as db:
         db.execute('PRAGMA query_only=ON')
         row = db.execute('SELECT chat FROM users WHERE id=? AND pw IS NOT NULL', (user,)).fetchone()
-    chat = row[0] if row else None
-    return chat if isinstance(chat,str) and re.fullmatch(r'[1-9][0-9]{0,19}',chat) else None
+    if row is None:return None
+    for key in ('TRINITY_EXECUTOR_CHAT_ID_'+user.upper(),'TRINITY_EXECUTOR_CHAT_ID'):
+        if key in os.environ:
+            chat=os.environ[key]
+            if not CHAT_ID.fullmatch(chat) or not chat.startswith('-'):
+                raise ValueError('Invalid explicit Telegram group destination')
+            return chat
+    chat=row[0]
+    return chat if isinstance(chat,str) and CHAT_ID.fullmatch(chat) else None
 
 
 def stamp(now):
@@ -110,15 +126,16 @@ class TelegramSender:
 
     def __call__(self, chat, text):
         import httpx
-        if not isinstance(chat,str) or not re.fullmatch(r'[1-9][0-9]{0,19}',chat):
-            raise DeliveryRejected('Private pairing required')
+        if not isinstance(chat,str) or not CHAT_ID.fullmatch(chat):
+            raise DeliveryRejected('Registered Telegram destination required')
         try:
             with httpx.Client(timeout=3,trust_env=False,follow_redirects=False,transport=self._transport) as client:
                 response=client.post('https://api.telegram.org/bot'+self._token+'/sendMessage',json={'chat_id':chat,'text':text,'parse_mode':'HTML','link_preview_options':{'is_disabled':True}})
             data=response.json()
             if response.status_code in (400,401,403,429) and data.get('ok') is False:
                 raise DeliveryRejected('Telegram rejected delivery')
-            if response.status_code!=200 or data.get('ok') is not True or str(data['result']['chat']['id'])!=chat or data['result']['chat']['type']!='private':
+            expected_types=('group','supergroup') if chat.startswith('-') else ('private',)
+            if response.status_code!=200 or data.get('ok') is not True or str(data['result']['chat']['id'])!=chat or data['result']['chat']['type'] not in expected_types:
                 raise DeliveryUnknown('Telegram delivery unconfirmed')
         except DeliveryRejected:
             raise
@@ -229,8 +246,8 @@ class Operations:
         pairing_error=False
         try:chat=resolve(self.user)
         except (OSError,ValueError,sqlite3.Error):chat=None;pairing_error=True
-        if chat is not None and (not isinstance(chat,str) or not re.fullmatch(r'[1-9][0-9]{0,19}',chat)):
-            raise ValueError('Invalid private pairing')
+        if chat is not None and (not isinstance(chat,str) or not CHAT_ID.fullmatch(chat)):
+            raise ValueError('Invalid registered Telegram destination')
         target=sha256(chat.encode()).hexdigest() if chat else None
         with self.store._connection() as db:
             db.execute('BEGIN IMMEDIATE')
