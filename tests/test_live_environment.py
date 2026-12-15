@@ -20,9 +20,10 @@ def account(tmp_path):
     route_config(store)
     store.save_credentials(b'{"client_id":"101","access_token":"fixture"}')
     path=store.db.parent/'LIVE_CNC_APPROVED.local.json'
-    def marker(mode=None):
+    def marker(mode=None, **extra):
         data=dict(phase=10,user='udit',client_id='101',route_sha256=execution.route_fingerprint(store),release_sha=RELEASE,approved=True)
         if mode is not None:data['mode']=mode
+        data.update(extra)
         path.write_text(json.dumps(data));path.chmod(0o600)
     marker()
     def session(req):
@@ -110,3 +111,62 @@ def test_deployment_release_does_not_arm_accounts(account,monkeypatch):
     assert client.post(PREFIX+'/execution-mode',headers=headers(),json={'environment':'LIVE','confirmed':True}).status_code==200
     assert execution.cnc_authorization(store)['enabled']
     assert not execution.cnc_authorization(AccountStore(root,'aman'))['enabled']
+
+
+def test_multi_mode_marker_allows_webui_switch_without_new_marker(account,monkeypatch):
+    _,store,marker,client,headers=account
+    marker(modes=['Manual Approval','Automatic'])
+    path=store.db.parent/'LIVE_CNC_APPROVED.local.json'
+    original=path.read_bytes()
+    monkeypatch.setattr(execution,'LIVE_CNC_RELEASE',RELEASE)
+    assert client.post(PREFIX+'/execution-mode',headers=headers(),
+                       json={'environment':'LIVE','confirmed':True}).status_code==200
+    assert execution.cnc_authorization(store)['enabled']
+    for mode in ('Automatic','Manual Approval'):
+        response=client.post(PREFIX+'/setup',headers=headers(),json={'mode':mode})
+        assert response.status_code==200, response.text
+        # Existing account-store policy clears LIVE on mode change. Authorization
+        # remains available without new operator approval; explicit UI opt-in remains.
+        assert store.selected_live_release() is None
+        assert execution.cnc_authorization(store)['available']
+        assert not execution.cnc_authorization(store)['enabled']
+        response=client.post(PREFIX+'/execution-mode',headers=headers(),
+                             json={'environment':'LIVE','confirmed':True})
+        assert response.status_code==200, response.text
+        assert execution.cnc_authorization(store)['enabled']
+        assert path.read_bytes()==original
+
+
+@pytest.mark.parametrize('fields',[{'modes':['Manual Approval']},{'mode':'Manual Approval'},{}])
+def test_manual_only_markers_block_automatic(account,monkeypatch,fields):
+    _,store,marker,client,headers=account
+    marker(**fields)
+    monkeypatch.setattr(execution,'LIVE_CNC_RELEASE',RELEASE)
+    store.set_live_release(RELEASE)
+    assert execution.cnc_authorization(store)['enabled']
+    assert client.post(PREFIX+'/setup',headers=headers(),json={'mode':'Automatic'}).status_code==200
+    result=execution.cnc_authorization(store)
+    assert not result['available'] and not result['enabled']
+    assert client.post(PREFIX+'/execution-mode',headers=headers(),
+                       json={'environment':'LIVE','confirmed':True}).status_code==409
+    # Even an already selected release cannot bypass the mode restriction.
+    store.set_live_release(RELEASE)
+    assert not execution.cnc_authorization(store)['enabled']
+
+
+@pytest.mark.parametrize('fields',[
+    {'modes':[]}, {'modes':['Paused']}, {'modes':['Manual Approval','unknown']},
+    {'modes':'Manual Approval'}, {'modes':None}, {'modes':42},
+    {'modes':{'Manual Approval':True}}, {'modes':[['Manual Approval']]},
+    {'modes':['Manual Approval','Manual Approval']},
+    {'modes':['Automatic','Automatic']},
+    {'mode':'Manual Approval','modes':['Manual Approval','Automatic']},
+])
+def test_malformed_multi_mode_markers_fail_closed(account,monkeypatch,fields):
+    _,store,marker,_,_=account
+    marker(**fields)
+    monkeypatch.setattr(execution,'LIVE_CNC_RELEASE',RELEASE)
+    store.set_live_release(RELEASE)
+    result=execution.cnc_authorization(store)
+    assert not result['available'] and not result['enabled']
+    assert result['authorization_evidence']=='INVALID'

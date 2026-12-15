@@ -83,10 +83,14 @@ def cnc_authorization(store, *, fixture_release=None):
             if path.stat().st_size>4096:raise ValueError('Invalid authorization')
             data=json.loads(path.read_text());cfg=credentials(store)
             required={'phase','user','client_id','route_sha256','release_sha','approved'}
-            # Existing markers authorize Manual Approval only. Automatic requires
-            # a distinct, explicit operator-reviewed mode in the private marker.
-            if (set(data) not in (required,required|{'mode'}) or
-                data.get('mode','Manual Approval') not in ('Manual Approval','Automatic') or
+            # Legacy single-mode markers retain their exact meaning. A reviewed
+            # list can explicitly authorize both modes without replacing the marker.
+            if set(data) not in (required,required|{'mode'},required|{'modes'}):
+                raise ValueError('Invalid authorization')
+            allowed_modes=data.get('modes',[data.get('mode','Manual Approval')])
+            if (not isinstance(allowed_modes,list) or not allowed_modes or
+                any(mode not in ('Manual Approval','Automatic') for mode in allowed_modes) or
+                len(set(allowed_modes))!=len(allowed_modes) or
                 data['phase']!=10 or data['user']!=store.db.parent.name or data['client_id']!=cfg['client_id'] or
                 data['route_sha256']!=route_fingerprint(store) or data['approved'] is not True or
                 not isinstance(data['release_sha'],str) or len(data['release_sha']) not in (40,64) or
@@ -98,7 +102,7 @@ def cnc_authorization(store, *, fixture_release=None):
                 enabled=(root.parent.name=='rehearsal' and marker.read_text()=='trinity-isolated-verification-v1\n' and data['release_sha']==fixture_release)
             else:
                 available=bool(not rehearsal and LIVE_CNC_RELEASE and store.product_mode()=='CNC'
-                               and store.settings()['mode']==data.get('mode','Manual Approval')
+                               and store.settings()['mode'] in allowed_modes
                                and data['release_sha']==LIVE_CNC_RELEASE)
                 enabled=available and store.selected_live_release()==LIVE_CNC_RELEASE
                 if available:evidence='APPROVED' if enabled else 'REVIEWED_TEST_MODE'
