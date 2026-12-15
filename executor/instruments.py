@@ -105,3 +105,48 @@ def refresh_master(path,transport=None):
         if os.path.exists(name):
             os.unlink(name)
     return len(index)
+
+
+def publish_master_digest(path, expected=None):
+    """Publish integrity metadata for the private, validated local master.
+
+    Only an independently reviewed seed or the official refresh caller uses
+    this function. A crash between CSV replacement and digest replacement
+    leaves a mismatch, never silently accepts arbitrary local changes.
+    """
+    import hashlib
+    from .account_store import _check_file
+    path=Path(path)
+    _check_file(path)
+    raw=path.read_bytes()
+    digest=hashlib.sha256(raw).hexdigest()
+    if expected is not None and digest!=expected:
+        raise ValueError('Reviewed instrument master checksum mismatch')
+    if len(parse_master(raw.decode('utf-8-sig')))<100:
+        raise ValueError('Incomplete instrument master')
+    sidecar=path.with_suffix('.sha256')
+    fd,name=tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd,'w',encoding='ascii') as stream:
+            stream.write(digest+'\n')
+            stream.flush();os.fsync(stream.fileno())
+        os.replace(name,sidecar)
+    finally:
+        if os.path.exists(name):os.unlink(name)
+    return digest
+
+
+def managed_master(path):
+    """Read one private CSV snapshot and its published digest; fail on mismatch."""
+    import hashlib
+    import re
+    from .account_store import _check_file
+    path=Path(path);sidecar=path.with_suffix('.sha256')
+    _check_file(path);_check_file(sidecar)
+    expected=sidecar.read_text(encoding='ascii').strip()
+    raw=path.read_bytes()
+    if not re.fullmatch(r'[a-f0-9]{64}',expected) or hashlib.sha256(raw).hexdigest()!=expected:
+        raise ValueError('Managed instrument master checksum mismatch')
+    result=parse_master(raw.decode('utf-8-sig'))
+    if len(result)<100:raise ValueError('Incomplete instrument master')
+    return result

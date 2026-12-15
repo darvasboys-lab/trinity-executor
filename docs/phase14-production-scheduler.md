@@ -1,0 +1,7 @@
+# Unified production scheduler (existing VM)
+
+Use scripts/install_production_scheduler.py as the existing service user with explicit CI-reviewed checkout SHA, independently reviewed calendar hash(es), independently reviewed seed instrument master hash, and confirmed broker trade timestamp timezone. Default is review-only; --apply installs all five job pairs and enables their timers plus the existing backup timer. Existing WebUI, backup key/configuration and account settings are preserved. Run outside trading windows; the migration requires both accounts in TEST and no tracked open orders. It never authorizes or selects LIVE. No sudo is used for broker operations.
+
+The managed-master option uses a private SHA-256 sidecar published only after the reviewed seed or official Dhan master refresh and schema validation. A crash or out-of-band modification fails closed until a successful refresh. Old pinned-hash deployments remain supported. Reviewed calendar years still need explicit source validation and installation; calendar holidays are never inferred from weekdays. Broker timezone is a one-time verified input, not an inferred default. Existing release and mode-bound account approval policy remains unchanged; WebUI TEST/LIVE selection does not install systemd units.
+
+Run installer --help for exact flags. Verify list-timers, TEST selections and next scheduled prepare after deployment. Actual broker acceptance is separate.

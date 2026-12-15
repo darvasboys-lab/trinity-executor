@@ -27,7 +27,7 @@ def check_hash(path, expected):
 
 
 def render_units(*, root, active_app, accounts, auth_dir, private_env, calendars, master_hash,
-                 trade_timezone, user, send_private=False):
+                 trade_timezone, user, send_private=False, jobs=JOBS, managed_master=False, scheduled_test_noop=False):
     if trade_timezone not in ('Asia/Kolkata','UTC'):
         raise ValueError('Independently verified trade timestamp timezone required')
     if not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_-]*',user):
@@ -46,11 +46,18 @@ def render_units(*, root, active_app, accounts, auth_dir, private_env, calendars
             '$TRINITY_REVIEWED_CALENDAR_ARGS':' '.join(args),'$TRINITY_TRADE_TIMEZONE':trade_timezone,
             '$TRINITY_MASTER_SHA256':master_hash,'$TRINITY_NOTIFICATION_ARGS':'--send-private' if send_private else ''}
     units={}
-    for job in JOBS:
+    if not jobs or not set(jobs).issubset({'prepare','execute','cutoff','reconcile','maintenance'}):raise ValueError('Unknown scheduler job')
+    for job in jobs:
         for kind in ('service','timer'):
             name=f'trinity-executor-{job}.{kind}'
             content=(TEMPLATES/(name+'.example')).read_text()
             for token,value in values.items():content=content.replace(token,value)
+            if kind=='service':
+                if managed_master:
+                    content=content.replace('--master-sha256 '+master_hash,'--managed-master')
+                    if job=='maintenance':content=content.replace('ExecStart=','ExecStart=',1).replace(' --root ',' --managed-master --root ',1)
+                if scheduled_test_noop and job in ('execute','cutoff'):
+                    content=content.replace(' --root ',' --scheduled-test-noop --root ',1)
             active_lines='\n'.join(line for line in content.splitlines() if not line.lstrip().startswith(('#',';')))
             if re.search(r'@[A-Z_]+@|\$TRINITY_[A-Z_]+',active_lines):raise ValueError('Unresolved systemd template')
             units[name]=content

@@ -17,6 +17,8 @@ def main():
     parser.add_argument('--calendar',type=Path,action='append',default=[])
     parser.add_argument('--calendar-sha256',action='append',default=[])
     parser.add_argument('--master-sha256')
+    parser.add_argument('--managed-master',action='store_true',help='Use the private checksum published by validated master refresh')
+    parser.add_argument('--scheduled-test-noop',action='store_true',help='Installed scheduler: TEST accounts with no open orders are successful no-ops')
     parser.add_argument('--evidence-dir',type=Path,help='Private operator-reviewed current normalized account evidence')
     parser.add_argument('--trade-timezone',choices=('Asia/Kolkata','UTC'))
     parser.add_argument('--send-private',action='store_true',help='Explicitly use existing paired private Telegram destination')
@@ -29,7 +31,11 @@ def main():
         from .paths import private_directory
         private_directory(args.root)
         private_directory(args.root/'data')
-        count=refresh_master(args.root/'data'/'scrip_master.csv')
+        path=args.root/'data'/'scrip_master.csv'
+        count=refresh_master(path)
+        if args.managed_master:
+            from .instruments import publish_master_digest
+            publish_master_digest(path)
         print(f'Instrument master updated: {count} symbols')
         return
     def refresh(user):
@@ -1174,7 +1180,7 @@ def authorized_cnc_job(journal, broker, job, *, clock, sessions, load_current=No
     return result
 
 
-def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None, maintain=None, resolve=None, send=None, live_runner=None):
+def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None, maintain=None, resolve=None, send=None, live_runner=None, scheduled_test_noop=False):
     """Pre-live scheduled command path. No place/modify/cancel adapter exists.
 
     Actual read-only preparation and confirmed-evidence accounting are wired by
@@ -1201,6 +1207,8 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
             result['eligible_tickets']=len(execution_candidates(journal,now))
             if enabled and live_runner is not None:
                 entered=True;result.update(live_runner(store,job));outcome,reason='OK','Authorized execution lifecycle checked'
+            elif scheduled_test_noop and store.selected_live_release() is None:
+                outcome,reason='OK','TEST: no real submissions'
             else:reason='LOCKED: Phase 10 not authorized; zero submissions'
         elif job=='cutoff':
             orders=[r for r in journal.orders() if r['trade_date']<day or (r['trade_date']==day and t>=time(15,25))]
@@ -1208,6 +1216,8 @@ def production_job(store, job, *, clock, sessions, prepare=None, reconcile=None,
             result['incomplete_sells']=sum(r['side']=='SELL' and r['filled']<r['quantity'] and r['state']!='NOT_SENT' for r in orders)
             if (enabled or cleanup_authorized(store)) and live_runner is not None:
                 entered=True;result.update(live_runner(store,job));outcome,reason='OK','Authorized cutoff lifecycle checked'
+            elif scheduled_test_noop and store.selected_live_release() is None and not result['open_orders']:
+                outcome,reason='OK','TEST: no tracked open orders'
             else:reason='LOCKED: verify pending broker orders independently'
         elif job=='reconcile':
             if reconcile is None or (t<time(15,30) and not any(r['trade_date']<day for r in journal.orders())):raise ValueError('No reconciliation window/evidence')
@@ -1279,7 +1289,11 @@ def production_cli(args):
             raise ValueError('Account evidence mismatch')
         return data
     def reviewed_master():
-        path=args.root/'data'/'scrip_master.csv';_check_file(path);raw=path.read_bytes()
+        path=args.root/'data'/'scrip_master.csv'
+        if getattr(args,'managed_master',False):
+            from .instruments import managed_master
+            return managed_master(path)
+        _check_file(path);raw=path.read_bytes()
         if sha256(raw).hexdigest()!=args.master_sha256:raise ValueError('Reviewed master hash required')
         return parse_master(raw.decode('utf-8-sig'))
     def eligibility_for(p,master,plan,reader,data):
@@ -1372,12 +1386,18 @@ def production_cli(args):
                 from .execution import ExecutionJournal,OPEN
                 if not any(r['state'] in OPEN for r in ExecutionJournal(store).orders()):
                     return {'user':user,'job':args.job,'outcome':'NOT_CONFIGURED','reason':'Account not onboarded','live_enabled':False,'real_order_mutations':0}
-            return production_job(store,args.job,clock=clock,sessions=sessions,prepare=prepare,reconcile=reconcile,maintain=maintain,resolve=resolve,send=send,live_runner=live_runner)
+            return production_job(store,args.job,clock=clock,sessions=sessions,prepare=prepare,reconcile=reconcile,maintain=maintain,resolve=resolve,send=send,live_runner=live_runner,scheduled_test_noop=getattr(args,'scheduled_test_noop',False))
         except Exception:return {'user':user,'job':args.job,'outcome':'FAILED','reason':'Private account unavailable','live_enabled':False,'real_order_mutations':0}
     with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(run,('udit','aman')))
     if args.job=='maintenance' and time(17)<=clock().astimezone(IST).time()<time(18):
         master_ok=False
-        try:refresh_master(args.root/'data'/'scrip_master.csv');master_ok=True
+        try:
+            path=args.root/'data'/'scrip_master.csv'
+            refresh_master(path)
+            if getattr(args,'managed_master',False):
+                from .instruments import publish_master_digest
+                publish_master_digest(path)
+            master_ok=True
         except Exception:results.append({'job':'master','outcome':'FAILED','reason':'Instrument refresh unavailable'})
         for result in results:
             health=result.pop('_health',None)
