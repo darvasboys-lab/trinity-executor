@@ -151,3 +151,13 @@ def test_c05_empty_is_distinct_from_unreadable(payload):
     else:
         with pytest.raises(DhanError):
             reader.holdings()
+
+
+def test_token_expiry_display_only():
+    import base64
+    from executor.dhan import token_expiry
+    enc=base64.urlsafe_b64encode(b'{"exp":1800000000}').decode().rstrip('=')
+    assert token_expiry({'access_token':'e30.'+enc+'.fixture'})=='2027-01-15T08:00:00+00:00'
+    assert token_expiry({'access_token':'opaque','expiry_time':'2026-12-16T17:00:00+05:30'})=='2026-12-16T11:30:00+00:00'
+    assert token_expiry({'access_token':'opaque','expiry_time':'example'}) is None
+    assert token_expiry({'access_token':'a.!.b'}) is None

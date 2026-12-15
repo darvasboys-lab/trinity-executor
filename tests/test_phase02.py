@@ -101,3 +101,36 @@ def test_dhan_connection_requires_session_and_credentials(env):
     assert client.post(PREFIX+'/test-dhan',headers=headers(**{'X-Trinity-CSRF':'bad'})).status_code==403
     result=client.post(PREFIX+'/test-dhan',headers=headers())
     assert result.status_code==503 and result.json()['reason']=='credentials_missing'
+
+
+def test_authenticated_first_session_provisions_only_own_account(env):
+    root,client=env
+    (root/'users'/'udit').rmdir()
+    assert client.get(PREFIX+'/status',headers={'Sec-Fetch-Site':'same-origin'}).status_code==401
+    assert not (root/'users'/'udit').exists()
+    result=client.get(PREFIX+'/status',headers=headers())
+    assert result.status_code==200
+    own=root/'users'/'udit'
+    assert own.stat().st_mode & 0o777 == 0o700
+    assert (own/'credentials.key').stat().st_mode & 0o777 == 0o600
+    assert (own/'executor.sqlite3').exists()
+    assert not (root/'users'/'aman'/'executor.sqlite3').exists()
+
+
+def test_same_client_blank_secrets_preserved_and_duplicate_rejected(env):
+    root,client=env
+    payload={'client_id':'12341536','access_token':SECRET,'pin':'1234','totp_secret':'fixture'}
+    assert client.post(PREFIX+'/setup',headers=headers(),json={'credentials':payload}).status_code==200
+    store=AccountStore(root,'udit')
+    stored=json.loads(store.load_credentials());stored.update(proxy_username='proxy-user',proxy_password='proxy-secret')
+    store.save_credentials(json.dumps(stored).encode())
+    result=client.post(PREFIX+'/setup',headers=headers(),json={'credentials':{'client_id':'12341536','access_token':'','pin':'','totp_secret':''}})
+    assert result.status_code==200
+    assert json.loads(store.load_credentials())==stored
+    status=result.json()['credential_status']
+    assert status['client_id_masked']=='***1536' and status['saved']['access_token'] and status['saved']['proxy_password']
+    assert SECRET not in result.text and 'proxy-secret' not in result.text and '12341536' not in result.text
+    assert client.post(PREFIX+'/setup',headers=headers('aman'),json={'credentials':payload}).status_code==409
+    assert not AccountStore(root,'aman').has_credentials()
+    assert client.post(PREFIX+'/setup',headers=headers(),json={'credentials':{'client_id':'new','access_token':''}}).status_code==422
+    assert json.loads(store.load_credentials())==stored

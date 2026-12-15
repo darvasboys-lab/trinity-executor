@@ -99,6 +99,17 @@ class AccountStore:
             conn.close()
 
     @contextmanager
+    def setup_lock(self):
+        """Serialize account identity changes across both private stores."""
+        directory = self.db.parent.parent
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    @contextmanager
     def credential_lock(self):
         # One short per-account lock for setup and token refresh only.
         path = self.db.parent / 'credentials.lock'

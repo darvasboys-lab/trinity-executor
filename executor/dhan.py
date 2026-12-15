@@ -546,6 +546,33 @@ def external_commitments(rows, known, instruments, sectors, fee_reserve):
             except (KeyError,TypeError,ValueError,DhanError,ArithmeticError):cash_known=False
     return buys,sells,reserved,cash_known
 
+def token_expiry(config):
+    """Display-only JWT expiry or explicit timezone-aware broker expiry.
+
+    Decoding is not signature verification and must never authorize orders.
+    Unknown or malformed metadata stays unknown.
+    """
+    token = config.get('access_token')
+    if not isinstance(token, str) or not token:
+        return None
+    try:
+        parts = token.split('.')
+        if len(parts) == 3 and len(parts[1]) <= 65536:
+            data = json.loads(base64.urlsafe_b64decode(parts[1] + '=' * (-len(parts[1]) % 4)))
+            exp = data.get('exp') if isinstance(data, dict) else None
+            if type(exp) in (int, float):
+                return datetime.fromtimestamp(exp, timezone.utc).isoformat()
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    try:
+        exp = datetime.fromisoformat(config.get('expiry_time'))
+        if exp.tzinfo is not None and exp.utcoffset() is not None:
+            return exp.astimezone(timezone.utc).isoformat()
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    return None
+
+
 def obtain_token(config, transport=None, *, now=None):
     """One adjacent-window retry on explicit Invalid TOTP; never retry ambiguous auth."""
     if isinstance(transport,AccountRoute):
@@ -600,7 +627,7 @@ def refresh_token(store, transport=None, *, observe=True):
                         raise
             evidence['funds']=DhanReader(new,route).funds()
             evidence['funds_identity_verified'] = True
-            return {'connected':True,'expiry_time':new.get('expiry_time'),**evidence}
+            return {'connected':True,'expiry_time':token_expiry(new),**evidence}
         except DhanError as exc:
             exc.evidence.update(evidence)
             raise
@@ -624,7 +651,7 @@ def test_connection(store,transport=None):
         evidence['funds_identity_verified'] = True
         holdings = reader.holdings()
         return {'connected':True,'checked_at':datetime.now(timezone.utc).isoformat(),'funds':funds,
-                'holding_count':len(holdings),'expiry_time':config.get('expiry_time'),**evidence}
+                'holding_count':len(holdings),'expiry_time':token_expiry(config),**evidence}
     except DhanError as exc:
         if exc.code=='account_identity_mismatch':
             evidence['funds_identity_verified']=False

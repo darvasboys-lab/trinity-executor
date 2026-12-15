@@ -13,8 +13,10 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from . import __version__
 from .account_store import AccountStore
+from .paths import initialize
+from cryptography.fernet import InvalidToken
 from .auth import SessionAuth
-from .dhan import DhanError, test_connection
+from .dhan import DhanError, test_connection, token_expiry
 from .tickets import TicketJournal, TicketConflict
 from .jobs import Operations, pairing, TelegramSender
 
@@ -33,14 +35,14 @@ class Credentials(BaseModel):
     @model_validator(mode='after')
     def validate_credentials(self):
         values = self.payload()
-        if any(not 0 < len(v) <= 4096 or not v.strip() for v in values.values()):
+        if not values.get('client_id') or any(len(v) > 4096 or not v.strip() for v in values.values()):
             raise ValueError('Invalid credential value')
-        if not (values.get('access_token') or (values.get('pin') and values.get('totp_secret'))):
-            raise ValueError('Provide token or PIN and TOTP secret')
+        if values['client_id'] != values['client_id'].strip():
+            raise ValueError('Invalid client ID')
         return self
 
     def payload(self):
-        return {k: v.get_secret_value() for k in type(self).model_fields if (v := getattr(self, k)) is not None}
+        return {k: v.get_secret_value() for k in type(self).model_fields if (v := getattr(self, k)) is not None and v.get_secret_value().strip()}
 
 
 class Setup(BaseModel):
@@ -82,6 +84,8 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
             raise HTTPException(503, 'Executor not configured')
         user = auth.verify(request, write=write)
         try:
+            if not dry_run and user in ('udit', 'aman'):
+                initialize(Path(root), (user,))
             return user, AccountStore(root, user)
         except (OSError, sqlite3.Error, ValueError):
             raise HTTPException(503, 'Private account storage unavailable') from None
@@ -93,7 +97,17 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
             paired=None
         ops=Operations(store).view(clock(),paired)
         observation=ops['observation']
-        return {'user':user,**store.settings(),'product':'CNC','credentials_saved':store.has_credentials(),
+        credential_status = {'client_id_masked': None, 'saved': {}, 'expiry_time': None}
+        if store.has_credentials():
+            try:
+                saved = json.loads(store.load_credentials())
+                client = saved['client_id']
+                credential_status = {'client_id_masked': '***' + (client[-4:] if len(client) > 4 else ''),
+                    'saved': {k: bool(saved.get(k)) for k in ('access_token','api_key','api_secret','pin','totp_secret','proxy_username','proxy_password')},
+                    'expiry_time': token_expiry(saved)}
+            except (OSError, ValueError, TypeError, KeyError, InvalidToken):
+                pass  # never disclose private storage errors or secrets
+        return {'user':user,**store.settings(),'product':'CNC','credentials_saved':store.has_credentials(), 'credential_status': credential_status,
                 'broker_connected':observation['connected'] if observation else None,
                 'operations':ops,'live_enabled':False,'dry_run':dry_run}
 
@@ -121,19 +135,31 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
         user, store = account(request, True)
         if dry_run: raise HTTPException(409, 'Verification-only account')
         try:
-            with store.credential_lock():
+            with store.setup_lock(), store.credential_lock():
                 before=store.settings()
                 payload=None
                 if body.credentials:
-                    payload=body.credentials.payload()
+                    submitted=body.credentials.payload()
                     previous=json.loads(store.load_credentials() or b'{}')
-                    if previous.get('client_id')==payload.get('client_id'):
-                        payload.update({k:previous[k] for k in ('proxy_username','proxy_password') if k in previous})
+                    same_client=previous.get('client_id')==submitted['client_id']
+                    payload={**previous, **submitted} if same_client else submitted
+                    if same_client and 'access_token' in submitted and submitted['access_token'] != previous.get('access_token'):
+                        payload.pop('expiry_time', None)  # old token metadata is not transferable
+                    if not (payload.get('access_token') or (payload.get('pin') and payload.get('totp_secret'))):
+                        raise HTTPException(422, 'Provide token or PIN and TOTP secret')
+                    if user in ('udit','aman'):
+                        other='aman' if user=='udit' else 'udit'
+                        peer_db=store.db.parent.parent / other / 'executor.sqlite3'
+                        if peer_db.exists() or peer_db.is_symlink():
+                            peer=AccountStore(Path(root),other)
+                            peer_config=json.loads(peer.load_credentials() or b'{}')
+                            if peer_config.get('client_id')==payload['client_id']:
+                                raise HTTPException(409, 'Client ID must be distinct for each account')
                 store.configure(mode=body.mode, capital_paise=body.capital_paise,
                                 credentials=json.dumps(payload).encode() if payload else None)
                 if payload:
                     Operations(store).connection(clock(),connected=None,evidence={'reason':'Credentials updated; verify connection'},generation=TicketJournal(store).context()['settings_generation'])
-        except (OSError, ValueError, sqlite3.Error):
+        except (OSError, ValueError, sqlite3.Error, InvalidToken):
             raise HTTPException(503, 'Unable to save private settings') from None
         settings_notice(store,before)
         return status(user, store)
