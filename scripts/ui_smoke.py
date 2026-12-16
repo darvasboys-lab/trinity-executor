@@ -77,17 +77,30 @@ def main():
         assert page.locator('#identity').inner_text()=='UDIT'
         page.keyboard.press('Escape');assert not page.locator('#refresh').is_visible()
         assert len([c for c in calls if c[0]=='POST'])==before
-        context['mode']='Automatic';context['product']='MTF';context['live']=True
+        context['mode']='Automatic';context['product']='CNC';context['live']=True
         page.locator('#profileTrigger').click();page.get_by_role('button',name='Refresh Dashboard',exact=True).click();page.locator('#profileTrigger[data-state=live]').wait_for()
-        assert page.locator('#profileMode').inner_text()=='AUTO' and page.locator('#profileProduct').inner_text()=='MTF'
+        assert page.locator('#profileMode').inner_text()=='AUTO' and page.locator('#profileProduct').inner_text()=='CNC'
+        context.update(product='MTF',live=False)
+        page.locator('#profileTrigger').click();page.get_by_role('button',name='Refresh Dashboard',exact=True).click();page.locator('#profileTrigger[data-state=test]').wait_for()
+        assert page.locator('#profileProduct').inner_text()=='MTF'
         context.update(mode='Manual Approval',product='CNC',live=False)
         page.locator('#profileTrigger').click();page.get_by_role('button',name='Refresh Dashboard',exact=True).click();page.locator('#profileTrigger[data-state=test]').wait_for()
+        for width,height in ((320,568),(390,844),(430,700),(390,500),(844,390),(1366,768)):
+            page.set_viewport_size({'width':width,'height':height})
+            page.locator('#profileTrigger').click()
+            assert page.locator('#profileMenuInitial').inner_text()=='U'
+            assert page.evaluate('''() => {const q=s=>document.querySelector(s),r=s=>q(s).getBoundingClientRect(),p=r('.profile-panel'),a=r('#profileTrigger'),i=r('.profile-identity'),f=r('.profile-facts'),n=r('.tm-global');return p.left>=0&&p.right<=innerWidth&&Math.abs(p.right-a.right)<1&&p.top>=a.bottom&&p.bottom<=n.top+1&&i.left>=p.left+10&&f.left>=p.left+10&&f.right<=p.right-10&&getComputedStyle(q('#profileMode')).color===getComputedStyle(q('#profileProduct')).color}'''), (width,height)
+            page.get_by_role('button',name='Close account details').click();assert not page.locator('#refresh').is_visible()
+        page.set_viewport_size({'width':390,'height':844})
         page.locator('#profileTrigger').click();page.get_by_role('button',name='Trading Preferences',exact=True).click();assert page.locator('#setup').is_visible() and not page.locator('#refresh').is_visible()
         page.get_by_role('button',name='Holdings',exact=True).click();page.get_by_text('Strategy 28 · Personal 2',exact=False).wait_for();assert page.locator('img').count()==0
         page.get_by_role('button',name='Tickets',exact=True).click();page.get_by_role('button',name='Approve',exact=True).click();page.get_by_text('Saved. No order submitted.').wait_for();page.wait_for_timeout(150)
         assert ('POST','/api/trinity-executor/approve',{'version':'a'*64}) in calls
         context['dry']=True;page.locator('#profileTrigger').click();page.get_by_role('button',name='Refresh Dashboard',exact=True).click();page.wait_for_timeout(150);assert page.get_by_role('button',name='Approve',exact=True).count()==0
+        context['dry']=False
+        page.locator('#profileTrigger').click();page.get_by_role('button',name='Refresh Dashboard',exact=True).click()
         page.get_by_role('button',name='Setup',exact=True).click()
+        page.locator('#test:enabled').wait_for()
         for width in (320,390,430,1366):
             page.set_viewport_size({'width':width,'height':844})
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
