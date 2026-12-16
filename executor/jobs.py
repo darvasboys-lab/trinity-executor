@@ -538,12 +538,13 @@ def _closing_cash_note(obs):
     except (ValueError,TypeError):when=None
     if status=='fresh' and when:return 'Verified at '+when+' · conservative CNC cash cap'
     if status=='last_verified' and when:return 'Last verified '+when+' · current closing cash unavailable'
-    return 'Closing cash verification unavailable; not assumed to be zero'
+    reason={'cash_cap_unverified':'Required broker cash fields unavailable','broker_read_failed':'Broker read failed','account_identity_mismatch':'Account identity not verified','not_checked':'Fresh broker check unavailable','observation_failed':'Closing observation failed'}.get(obs.get('reason'),'Closing cash verification unavailable')
+    return reason+'; not assumed to be zero'
 
 
 def _closing_card(plan,now,dry_run,obs):
     m=Operations._money
-    c=_card_base('15:30 CLOSING REPORT',plan['user'],now,dry_run,product=plan.get('product','CNC'))
+    c=_card_base('15:30 CLOSING REPORT',plan['user'],now,dry_run,product=plan.get('product','CNC'),footer='Trinity Momentum V2.0 · Strategy holdings from actual local ledger; verify broker status.')
     rows=[]
     for r in plan.get('orders',[]):
         rows.append(([(r['side'],'green' if r['side']=='BUY' else 'red'),r['symbol'],f"{r['filled']}/{r['quantity']}",(_display_order_state(r['state']),'green' if r['state']=='FILLED' else 'red' if r['state']=='REJECTED' else 'amber'),_display_cancel_state(r['cancel_state'])],None))
@@ -666,7 +667,10 @@ class Operations:
                 age=(now-datetime.fromisoformat(obs['cash_observed_at'])).total_seconds()
                 if not 0<=age<=120:obs['cash_status']='last_verified'
             except (TypeError,ValueError,KeyError):return {}
-        if obs.get('checked_at','')[:10]!=stamp(now)[:10]:
+        try:
+            ledger_age=(now-datetime.fromisoformat(obs['checked_at'])).total_seconds()
+        except (KeyError,ValueError,TypeError):ledger_age=-1
+        if not 0<=ledger_age<=120 or obs.get('checked_at','')[:10]!=stamp(now)[:10]:
             obs['holdings']=None
             obs['funds']['eligible_strategy_cash_paise']=None
         return obs
@@ -1315,7 +1319,7 @@ def capture_closing_observation(portfolio, *, clock, reader_factory):
                 cap=value;cash_at=stamp(clock());status='fresh';reason=None
             else:reason='cash_cap_unverified'
         except DhanError as exc:
-            reason='account_identity_mismatch' if exc.code=='account_identity_mismatch' else 'broker_read_failed'
+            reason='account_identity_mismatch' if exc.code in ('account_identity_mismatch','account_route_identity_mismatch','account_routes_not_distinct') else 'broker_read_failed'
         except (OSError,ValueError,TypeError,KeyError):
             reason='broker_read_failed'
     # A cross-account response is not a transient failure: suppress all fallback.
@@ -1333,17 +1337,21 @@ def capture_closing_observation(portfolio, *, clock, reader_factory):
                 if aware(dt) and dt<=start:
                     cap=value;cash_at=stamp(dt);status='last_verified';break
             except (TypeError,ValueError):continue
-    snap=portfolio.ledger.snapshot()
-    # Existing eligibility calculation only for local strategy cash. Broker
-    # ownership/sellability is intentionally not inferred from the ledger.
-    eligible=portfolio.eligibility(broker_cash=None,strategy_cash=snap['cash'],
-        broker_delivery={},personal_quantity={})
-    holdings=[{'symbol':r['symbol'],'quantity':r['quantity']} for r in snap['positions']]
-    if portfolio.ledger.snapshot()['revision']!=snap['revision']:
-        holdings=None;eligible={}
+    # Ledger observation and broker cash evidence are independent: failure
+    # to read one must not erase the other or invent a zero balance.
+    holdings=None;eligible={};ledger_reason=None
+    try:
+        snap=portfolio.ledger.snapshot()
+        holdings=[{'symbol':r['symbol'],'quantity':r['quantity']} for r in snap['positions']]
+        eligible=portfolio.eligibility(broker_cash=None,strategy_cash=snap['cash'],
+            broker_delivery={},personal_quantity={})
+        if portfolio.ledger.snapshot()['revision']!=snap['revision']:
+            holdings=None;eligible={};ledger_reason='ledger_changed'
+    except Exception:
+        holdings=None;eligible={};ledger_reason='ledger_observation_unavailable'
     end=clock()
     record=dict(settings_generation=generation,checked_at=stamp(end),
-        cash_observed_at=cash_at,cash_status=status,reason=reason,
+        cash_observed_at=cash_at,cash_status=status,reason=reason,ledger_reason=ledger_reason,
         funds={'eligible_broker_cash_paise':cap,'eligible_strategy_cash_paise':eligible.get('eligible_strategy_cash_paise')},
         holdings=holdings)
     ops._record('closing-observation','closing-observation',record,'RECORDED',end)

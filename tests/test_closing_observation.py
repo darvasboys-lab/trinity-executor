@@ -91,3 +91,20 @@ def test_generation_changes_during_fetch_fail_closed(setup):
         return dict(cnc_cash_cap_paise=100)
     assert jobs.capture_closing_observation(p,clock=lambda:NOW,reader_factory=lambda s:SimpleNamespace(funds=funds))=={}
     assert ops.closing_observation(NOW)=={}
+
+def test_ledger_failure_does_not_erase_verified_broker_cash(setup):
+    p,ops,_=setup
+    def broken():raise ValueError('ledger unavailable')
+    p.ledger.snapshot=broken
+    obs=jobs.capture_closing_observation(p,clock=lambda:NOW,reader_factory=lambda s:SimpleNamespace(funds=lambda:dict(cnc_cash_cap_paise=97946)))
+    assert obs['cash_status']=='fresh'
+    assert obs['funds']==dict(eligible_broker_cash_paise=97946,eligible_strategy_cash_paise=None)
+    assert obs['holdings'] is None
+    assert obs['ledger_reason']=='ledger_observation_unavailable'
+
+def test_old_ledger_snapshot_is_not_current(setup):
+    p,ops,_=setup
+    jobs.capture_closing_observation(p,clock=lambda:NOW,reader_factory=lambda s:SimpleNamespace(funds=lambda:dict(cnc_cash_cap_paise=97946)))
+    old=ops.closing_observation(NOW+timedelta(minutes=3))
+    assert old['cash_status']=='last_verified'
+    assert old['holdings'] is None and old['funds']['eligible_strategy_cash_paise'] is None
