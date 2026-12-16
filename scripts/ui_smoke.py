@@ -34,26 +34,35 @@ def main():
         assert page.locator('.tm-global').evaluate("(e)=>getComputedStyle(e).position")=='relative'
         assert page.locator('#overview').get_by_text('Account Status',exact=True).is_visible()
         assert 'Three Gems' not in page.locator('#overview').inner_text()
-        # Geometry checks: the global navigation occupies its own viewport row.
-        for width,height in ((320,568),(390,844),(430,700),(390,500),(1366,768)):
+        # Geometry checks: both navigation boundaries occupy their own viewport rows.
+        for width,height in ((320,568),(390,844),(430,700),(390,500),(844,390),(1366,768)):
             page.set_viewport_size({'width':width,'height':height})
             for tab in ('Overview','Tickets','Holdings','History','Setup'):
                 page.locator('main').evaluate('(el)=>el.scrollTop=0')
                 page.get_by_role('button',name=tab,exact=True).click()
+                assert page.locator('main').evaluate('(el)=>el.scrollTop')==0
+                top_y=page.locator('.executor-top-stack').bounding_box()['y']
+                tabs_y=page.locator('.section-tabs').bounding_box()['y']
+                assert page.evaluate("""() => {const m=document.querySelector('main').getBoundingClientRect(),a=document.querySelector('main section:not([hidden]) article').getBoundingClientRect();return a.top>=m.top-1;}""")
                 page.locator('main').evaluate('(el)=>el.scrollTop=el.scrollHeight')
                 assert page.evaluate("""() => {
                     const main=document.querySelector('main').getBoundingClientRect();
+                    const top=document.querySelector('.executor-top-stack').getBoundingClientRect();
+                    const tabs=document.querySelector('.section-tabs').getBoundingClientRect();
                     const nav=document.querySelector('.tm-global').getBoundingClientRect();
                     const foot=document.querySelector('footer').getBoundingClientRect();
-                    return main.bottom<=nav.top+1 && foot.bottom<=main.bottom+1 &&
+                    return top.top>=-1 && tabs.bottom<=top.bottom+1 && top.bottom<=main.top+1 && main.height>80 && main.bottom<=nav.top+1 && foot.bottom<=main.bottom+1 &&
                            foot.top>=main.top-1 && nav.bottom<=innerHeight+1 &&
                            nav.left>=0 && nav.right<=innerWidth+1;
                 }"""), (width,height,tab)
                 if width<=900:
                     assert page.evaluate("""() => {const n=document.querySelector('.tm-global'),r=n.getBoundingClientRect(),s=getComputedStyle(n);return Math.abs(r.left)<1 && Math.abs(r.right-innerWidth)<1 && Math.abs(r.bottom-innerHeight)<1 && s.borderTopLeftRadius==='0px';}"""), (width,height,tab)
+                assert abs(page.locator('.executor-top-stack').bounding_box()['y']-top_y)<0.5
+                assert abs(page.locator('.section-tabs').bounding_box()['y']-tabs_y)<0.5
                 nav_y=page.locator('.tm-global').bounding_box()['y']
                 page.locator('main').evaluate('(el)=>el.scrollTop=0')
                 assert abs(page.locator('.tm-global').bounding_box()['y']-nav_y)<0.5
+                assert abs(page.locator('.section-tabs').bounding_box()['y']-tabs_y)<0.5
         page.set_viewport_size({'width':390,'height':844})
         page.get_by_role('button',name='Holdings',exact=True).click();page.get_by_text('Strategy 28 · Personal 2',exact=False).wait_for();assert page.locator('img').count()==0
         page.get_by_role('button',name='Tickets',exact=True).click();page.get_by_role('button',name='Approve',exact=True).click();page.get_by_text('Saved. No order submitted.').wait_for();page.wait_for_timeout(150)
