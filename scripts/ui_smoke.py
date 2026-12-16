@@ -41,6 +41,11 @@ def main():
                 page.locator('main').evaluate('(el)=>el.scrollTop=0')
                 page.get_by_role('button',name=tab,exact=True).click()
                 assert page.locator('main').evaluate('(el)=>el.scrollTop')==0
+                assert page.locator('main > .account-strip').count()==1
+                assert page.locator('.executor-top-stack .account-strip').count()==0
+                assert page.locator('.tm-shell #refresh').is_visible()
+                assert page.locator('.tm-shell #release').is_visible()
+                account_y=page.locator('.account-strip').bounding_box()['y']
                 top_y=page.locator('.executor-top-stack').bounding_box()['y']
                 tabs_y=page.locator('.section-tabs').bounding_box()['y']
                 assert page.evaluate("""() => {const m=document.querySelector('main').getBoundingClientRect(),a=document.querySelector('main section:not([hidden]) article').getBoundingClientRect();return a.top>=m.top-1;}""")
@@ -57,6 +62,11 @@ def main():
                 }"""), (width,height,tab)
                 if width<=900:
                     assert page.evaluate("""() => {const n=document.querySelector('.tm-global'),r=n.getBoundingClientRect(),s=getComputedStyle(n);return Math.abs(r.left)<1 && Math.abs(r.right-innerWidth)<1 && Math.abs(r.bottom-innerHeight)<1 && s.borderTopLeftRadius==='0px';}"""), (width,height,tab)
+                scroll=page.locator('main').evaluate('(el)=>el.scrollTop')
+                assert abs(page.locator('.account-strip').bounding_box()['y']-account_y+scroll)<1
+                if scroll>=page.locator('.account-strip').bounding_box()['height']+12:
+                    assert page.evaluate("""() => document.querySelector('.account-strip').getBoundingClientRect().bottom<=document.querySelector('main').getBoundingClientRect().top+1""")
+                assert page.evaluate("""() => {const r=document.querySelector('#refresh').getBoundingClientRect(),b=document.querySelector('#release').getBoundingClientRect();return r.top>=0 && r.right<=innerWidth && b.right<=r.left+1;}""")
                 assert abs(page.locator('.executor-top-stack').bounding_box()['y']-top_y)<0.5
                 assert abs(page.locator('.section-tabs').bounding_box()['y']-tabs_y)<0.5
                 nav_y=page.locator('.tm-global').bounding_box()['y']
