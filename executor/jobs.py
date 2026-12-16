@@ -530,9 +530,20 @@ def _health_card(user,now,dry_run,evidence,summary,matched,route_ok,ready,recove
     return c,_caption(user,dry_run,'17:00 Broker Health',result+' · Token Valid Until '+expiry_label)
 
 
+def _closing_cash_note(obs):
+    """Never present a preparation or earlier closing balance as current."""
+    status=obs.get('cash_status')
+    at=obs.get('cash_observed_at')
+    try:when=datetime.fromisoformat(at).astimezone(IST).strftime('%d %b %Y · %H:%M:%S IST') if at else None
+    except (ValueError,TypeError):when=None
+    if status=='fresh' and when:return 'Verified at '+when+' · conservative CNC cash cap'
+    if status=='last_verified' and when:return 'Last verified '+when+' · current closing cash unavailable'
+    return 'Closing cash verification unavailable; not assumed to be zero'
+
+
 def _closing_card(plan,now,dry_run,obs):
     m=Operations._money
-    c=_card_base('15:30 CLOSING REPORT',plan['user'],now,dry_run)
+    c=_card_base('15:30 CLOSING REPORT',plan['user'],now,dry_run,product=plan.get('product','CNC'))
     rows=[]
     for r in plan.get('orders',[]):
         rows.append(([(r['side'],'green' if r['side']=='BUY' else 'red'),r['symbol'],f"{r['filled']}/{r['quantity']}",(_display_order_state(r['state']),'green' if r['state']=='FILLED' else 'red' if r['state']=='REJECTED' else 'amber'),_display_cancel_state(r['cancel_state'])],None))
@@ -545,9 +556,11 @@ def _closing_card(plan,now,dry_run,obs):
     holdings=obs.get('holdings')
     c['sections'].append(('holdings','Strategy Holdings',([f"{h['symbol']} × {h['quantity']}" for h in holdings] or ['None']) if holdings is not None else ['Not observed']))
     c['sections'].append(('capital','Capital & allocation',[
-        ('Eligible Budget',m(plan.get('eligible_buy_cash_paise')),'gold',None),
-        ('Verified CNC Cash',m((obs.get('funds') or {}).get('eligible_broker_cash_paise')),None,None)]))
-    return c,_caption(plan['user'],dry_run,'15:30 Closing Report',f"{len(rows)} orders · Cash {cash}")
+        ('Prepared Eligible Budget',m(plan.get('eligible_buy_cash_paise')),'gold','Preparation snapshot · not closing cash'),
+        ('Last Verified CNC Cash' if obs.get('cash_status')=='last_verified' else 'Verified CNC Cash',m((obs.get('funds') or {}).get('eligible_broker_cash_paise')),None,_closing_cash_note(obs))]))
+    broker=m((obs.get('funds') or {}).get('eligible_broker_cash_paise'))
+    cash_label='Last verified CNC cash' if obs.get('cash_status')=='last_verified' else 'CNC cash'
+    return c,_caption(plan['user'],dry_run,'15:30 Closing Report',f"{len(rows)} orders · {cash_label} {broker}")
 
 
 def _order_card(r,execution,now,dry_run):
@@ -637,6 +650,26 @@ class Operations:
                      adjustedSymbols=(signal_plan or {}).get('adjustedSymbols'),broker_checked_at=broker_checked_at,
                      connected=connected,funds=funds,holdings=positions,history=snapshot['transactions'],reason=reason,
                      personal_holdings=[{'symbol':s,'quantity':q} for s,q in sorted(personal.items()) if q>0] if personal_quantities is not None else None)
+
+    def closing_observation(self, now):
+        """Account- and settings-bound reporting evidence, never execution input."""
+        with self.store._connection() as db:
+            generation=db.execute('SELECT settings_generation FROM preferences WHERE id=1').fetchone()[0]
+            row=db.execute("SELECT body FROM job_runs WHERE user=? AND key='closing-observation'",(self.user,)).fetchone()
+        if row is None:return {}
+        obs=json.loads(row[0])
+        if obs.get('settings_generation')!=generation or obs.get('checked_at','')>stamp(now):return {}
+        # The stored record may be inspected later, but only a recent capture
+        # in the same session can describe the closing balance as fresh.
+        if obs.get('cash_status')=='fresh':
+            try:
+                age=(now-datetime.fromisoformat(obs['cash_observed_at'])).total_seconds()
+                if not 0<=age<=120:obs['cash_status']='last_verified'
+            except (TypeError,ValueError,KeyError):return {}
+        if obs.get('checked_at','')[:10]!=stamp(now)[:10]:
+            obs['holdings']=None
+            obs['funds']['eligible_strategy_cash_paise']=None
+        return obs
 
     def connection(self,now,*,connected,evidence,generation):
         # Store only approved scalar diagnostics, not raw broker replies or secrets.
@@ -885,9 +918,12 @@ class Operations:
         if not plan.get('orders'):lines.append('No recorded orders')
         a=plan.get('accounting');lines.append(f"🧾 Pending Reconciliation: {a['pending_count']}" if a else '🧾 Pending Reconciliation: Not observed')
         lines.append('💰 Estimated Charges: '+(escape(', '.join(a.get('provisional_fee_symbols',[]))) if a else 'Not observed'))
-        obs=self.view(now).get('observation') or {}
+        obs=self.closing_observation(now)
         lines.append('💵 Eligible Strategy Cash: '+self._money((obs.get('funds') or {}).get('eligible_strategy_cash_paise')))
-        lines.append('Strategy Holdings: '+(escape(', '.join(f"{h['symbol']} × {h['quantity']}" for h in obs['holdings'])) if obs.get('holdings') is not None else 'Not observed'))
+        lines.append('Strategy Holdings (actual ledger): '+(escape(', '.join(f"{h['symbol']} × {h['quantity']}" for h in obs['holdings']) or 'None') if obs.get('holdings') is not None else 'Not observed'))
+        lines.append('Prepared Eligible Budget: '+self._money(plan.get('eligible_buy_cash_paise'))+' (preparation snapshot)')
+        lines.append(('Last Verified CNC Cash: ' if obs.get('cash_status')=='last_verified' else 'Verified CNC Cash: ')+self._money((obs.get('funds') or {}).get('eligible_broker_cash_paise')))
+        lines.append(escape(_closing_cash_note(obs)))
         return self.deliver(('dry:' if dry_run else '')+'close:'+plan['trade_date'],'\n'.join(lines),now,resolve=resolve,send=send,html=True,card=lambda:_with_card_account(_closing_card(plan,now,dry_run,obs),self.store))
 
     def health_message(self,now,*,evidence,sessions,master_ok,resolve=None,send=None,dry_run=False):
@@ -1257,6 +1293,65 @@ def live_eligibility(portfolio, plan, reader, master, *, clock, display_funds=No
     return eligible
 
 
+def capture_closing_observation(portfolio, *, clock, reader_factory):
+    """Reporting only. Fresh account-bound cash cap and actual ledger after reconciliation.
+
+    No order adapter, ledger mutation, ticket regeneration or personal ownership
+    inference. A failed fresh read may use only same-generation verified cash
+    with its original timestamp, never an eligible budget or nominal balance.
+    """
+    store=portfolio.store;ops=Operations(store);start=clock()
+    with store._connection() as db:
+        generation=db.execute('SELECT settings_generation FROM preferences WHERE id=1').fetchone()[0]
+        saved=db.execute('SELECT observed_at,body FROM daily_plans WHERE user=? AND session_date=? AND settings_generation=?',
+                         (ops.user,stamp(start)[:10],generation)).fetchone()
+    previous=ops.closing_observation(start)
+    cap=None;cash_at=None;status='unavailable';reason='not_checked'
+    if reader_factory is not None:
+        try:
+            funds=reader_factory(store).funds()
+            value=funds.get('cnc_cash_cap_paise')
+            if type(value) is int and value>=0:
+                cap=value;cash_at=stamp(clock());status='fresh';reason=None
+            else:reason='cash_cap_unverified'
+        except DhanError as exc:
+            reason='account_identity_mismatch' if exc.code=='account_identity_mismatch' else 'broker_read_failed'
+        except (OSError,ValueError,TypeError,KeyError):
+            reason='broker_read_failed'
+    # A cross-account response is not a transient failure: suppress all fallback.
+    if cap is None and reason!='account_identity_mismatch' and previous.get('reason')!='account_identity_mismatch':
+        candidates=[]
+        old=(previous.get('funds') or {}).get('eligible_broker_cash_paise')
+        old_at=previous.get('cash_observed_at')
+        if type(old) is int and old>=0 and old_at:candidates.append((old_at,old))
+        if saved:
+            at,raw=saved;prepared=json.loads(raw).get('broker_cash_cap_paise')
+            if type(prepared) is int and prepared>=0:candidates.append((at,prepared))
+        for at,value in sorted(candidates,reverse=True):
+            try:
+                dt=datetime.fromisoformat(at)
+                if aware(dt) and dt<=start:
+                    cap=value;cash_at=stamp(dt);status='last_verified';break
+            except (TypeError,ValueError):continue
+    snap=portfolio.ledger.snapshot()
+    # Existing eligibility calculation only for local strategy cash. Broker
+    # ownership/sellability is intentionally not inferred from the ledger.
+    eligible=portfolio.eligibility(broker_cash=None,strategy_cash=snap['cash'],
+        broker_delivery={},personal_quantity={})
+    holdings=[{'symbol':r['symbol'],'quantity':r['quantity']} for r in snap['positions']]
+    if portfolio.ledger.snapshot()['revision']!=snap['revision']:
+        holdings=None;eligible={}
+    end=clock()
+    record=dict(settings_generation=generation,checked_at=stamp(end),
+        cash_observed_at=cash_at,cash_status=status,reason=reason,
+        funds={'eligible_broker_cash_paise':cap,'eligible_strategy_cash_paise':eligible.get('eligible_strategy_cash_paise')},
+        holdings=holdings)
+    ops._record('closing-observation','closing-observation',record,'RECORDED',end)
+    # The reader may have raced with an account settings change. Never publish
+    # its evidence under the new generation.
+    return ops.closing_observation(end)
+
+
 def reconcile_daybook(portfolio,reader,*,trade_timezone):
     """Only match complete account-bound daybook executions to existing intents.
 
@@ -1511,6 +1606,17 @@ def production_cli(args):
                 # Existing confirmed evidence can still be accounted locally.
                 result=p.sync_confirmed({},trade_timezone=args.trade_timezone);result['unresolved_orders']=sum(r['state'] in ('CLAIMED','UNKNOWN','ACK','PARTIAL','CANCEL_PENDING') for r in p.orders());result['book_unavailable']=True
         else:result=p.sync_confirmed(data.get('fee_evidence',{}),trade_timezone=args.trade_timezone)
+        if args.job=='reconcile':
+            try:
+                observation=capture_closing_observation(p,clock=clock,reader_factory=reader_for_account if args.evidence_dir is None else None)
+                result['closing_cash_status']=observation.get('cash_status','unavailable')
+                result['closing_cash_reason']=observation.get('reason')
+            except Exception:
+                # Reporting evidence failure must not suppress the accounting report.
+                result['closing_cash_status']='unavailable';result['closing_cash_reason']='observation_failed'
+                # Invalidate any earlier snapshot as a fresh closing observation.
+                generation=TicketJournal(store).context()['settings_generation'];at=clock()
+                Operations(store)._record('closing-observation','closing-observation',dict(settings_generation=generation,checked_at=stamp(at),cash_status='unavailable',reason='observation_failed',funds={},holdings=None),'RECORDED',at)
         if send is not None:
             try:Operations(store).order_notices(p,clock(),resolve=resolve,send=send,portfolio=p,dry_run=not enabled)
             except Exception:pass
