@@ -84,12 +84,15 @@ def main():
         page.locator('#profileTrigger').click();page.get_by_role('button',name='Refresh Dashboard',exact=True).click();page.locator('#profileTrigger[data-state=test]').wait_for()
         assert page.locator('#profileProduct').inner_text()=='MTF'
         context.update(mode='Manual Approval',product='CNC',live=False)
-        page.locator('#profileTrigger').click();page.get_by_role('button',name='Refresh Dashboard',exact=True).click();page.locator('#profileTrigger[data-state=test]').wait_for()
+        page.locator('#profileTrigger').click();page.get_by_role('button',name='Refresh Dashboard',exact=True).click();page.locator('#profileTrigger[data-state=test]').wait_for();page.locator('#profileProduct').get_by_text('CNC',exact=True).wait_for()
         for width,height in ((320,568),(390,844),(430,700),(390,500),(844,390),(1366,768)):
             page.set_viewport_size({'width':width,'height':height})
             page.locator('#profileTrigger').click()
             assert page.locator('#profileMenuInitial').inner_text()=='U'
             assert page.evaluate('''() => {const q=s=>document.querySelector(s),r=s=>q(s).getBoundingClientRect(),p=r('.profile-panel'),a=r('#profileTrigger'),i=r('.profile-identity'),f=r('.profile-facts'),n=r('.tm-global');return p.left>=0&&p.right<=innerWidth&&Math.abs(p.right-a.right)<1&&p.top>=a.bottom&&p.bottom<=n.top+1&&i.left>=p.left+10&&f.left>=p.left+10&&f.right<=p.right-10&&getComputedStyle(q('#profileMode')).color===getComputedStyle(q('#profileProduct')).color}'''), (width,height)
+            assert page.evaluate('''() => {const p=document.querySelector('.profile-panel');return p.getBoundingClientRect().height<=260&&p.scrollWidth<=p.clientWidth+1}'''), (width,height)
+            if height>=500:
+                assert page.evaluate('''() => {const p=document.querySelector('.profile-panel');return p.scrollHeight<=p.clientHeight+1}'''), (width,height)
             page.get_by_role('button',name='Close account details').click();assert not page.locator('#refresh').is_visible()
         page.set_viewport_size({'width':390,'height':844})
         page.locator('#profileTrigger').click();page.get_by_role('button',name='Trading Preferences',exact=True).click();assert page.locator('#setup').is_visible() and not page.locator('#refresh').is_visible()
