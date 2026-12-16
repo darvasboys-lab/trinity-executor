@@ -8,7 +8,7 @@ BASE='http://127.0.0.1:18775'
 
 
 def main():
-    calls=[];context={'user':'udit','mode':'Manual Approval','dry':False,'foreign':False}
+    calls=[];context={'user':'udit','mode':'Manual Approval','dry':False,'foreign':False,'live':False,'product':'CNC'}
     def route(r):
         req=r.request;path=req.url.removeprefix(BASE).split('?',1)[0];user=context['user'];calls.append((req.method,path,req.post_data_json if req.method=='POST' else None))
         if path=='/executor/':return r.fulfill(path=str(WEB/'index.html'),content_type='text/html')
@@ -16,7 +16,7 @@ def main():
             return r.fulfill(path=str(WEB/path.rsplit('/',1)[-1]),content_type='application/javascript' if path.endswith('.js') else 'text/css')
         if path=='/api/trinity-v2/auth/session':return r.fulfill(json={'authenticated':True,'user':user,'csrf':'fake-csrf'})
         if path=='/api/trinity-executor/status':
-            return r.fulfill(json={'user':'aman' if context['foreign'] else user,'mode':context['mode'],'operations':{'runner':{'state':'STALE'},'observation':{'signal_date':'2026-12-14','funds':{'equity_paise':300000000},'holdings':[{'symbol':'ABC','quantity':28,'personal_quantity':2,'sector':'<img src=x onerror=alert(1)>','basis':100000}],'history':[]},'telegram':{'paired':True,'deliveries':[]}}})
+            return r.fulfill(json={'user':'aman' if context['foreign'] else user,'mode':context['mode'],'product':context['product'],'live_enabled':context['live'],'dry_run':context['dry'],'operations':{'runner':{'state':'STALE'},'observation':{'signal_date':'2026-12-14','funds':{'equity_paise':300000000},'holdings':[{'symbol':'ABC','quantity':28,'personal_quantity':2,'sector':'<img src=x onerror=alert(1)>','basis':100000}],'history':[]},'telegram':{'paired':True,'deliveries':[]}}})
         if path=='/api/trinity-executor/plan':return r.fulfill(json={'user':user,'actionable':True,'dry_run':context['dry'],'tickets':[{'side':'BUY','symbol':'ABC','quantity':5,'limit_price':'100.05','state':'PREVIEW','version':'a'*64,'fee_reserve_paise':50}],'orders':[]})
         if path in ('/api/trinity-executor/approve','/api/trinity-executor/pause','/api/trinity-executor/setup'):
             assert req.headers['x-trinity-csrf']=='fake-csrf' and req.headers['x-trinity-action']=='executor-v1'
@@ -28,7 +28,7 @@ def main():
         browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH','/usr/bin/chromium'),headless=True,args=['--no-sandbox'])
         page=browser.new_page(viewport={'width':390,'height':844});page.route('**/*',route)
         errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
-        page.goto(BASE+'/executor/');page.get_by_text('UDIT · Manual Approval · CNC').wait_for();page.get_by_text('System Health',exact=True).wait_for();assert page.locator('#ops').get_by_text('Daily Health Report',exact=True).count()==1;assert 'Report Freshness Deadline' not in page.locator('#ops').inner_text()
+        page.goto(BASE+'/executor/');page.locator('#profileInitial').get_by_text('U',exact=True).wait_for();page.get_by_text('System Health',exact=True).wait_for();assert page.locator('#ops').get_by_text('Daily Health Report',exact=True).count()==1;assert 'Report Freshness Deadline' not in page.locator('#ops').inner_text()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert page.locator('.tm-global a[aria-current="page"]').inner_text().strip()=='Executor'
         assert page.locator('.tm-global').evaluate("(e)=>getComputedStyle(e).position")=='relative'
@@ -41,11 +41,10 @@ def main():
                 page.locator('main').evaluate('(el)=>el.scrollTop=0')
                 page.get_by_role('button',name=tab,exact=True).click()
                 assert page.locator('main').evaluate('(el)=>el.scrollTop')==0
-                assert page.locator('main > .account-strip').count()==1
-                assert page.locator('.executor-top-stack .account-strip').count()==0
-                assert page.locator('.tm-shell #refresh').is_visible()
-                assert page.locator('.tm-shell #release').is_visible()
-                account_y=page.locator('.account-strip').bounding_box()['y']
+                assert page.locator('.account-strip').count()==0
+                assert page.locator('#profileTrigger').is_visible()
+                assert not page.locator('#refresh').is_visible()
+                profile_y=page.locator('#profileTrigger').bounding_box()['y']
                 top_y=page.locator('.executor-top-stack').bounding_box()['y']
                 tabs_y=page.locator('.section-tabs').bounding_box()['y']
                 assert page.evaluate("""() => {const m=document.querySelector('main').getBoundingClientRect(),a=document.querySelector('main section:not([hidden]) article').getBoundingClientRect();return a.top>=m.top-1;}""")
@@ -62,11 +61,8 @@ def main():
                 }"""), (width,height,tab)
                 if width<=900:
                     assert page.evaluate("""() => {const n=document.querySelector('.tm-global'),r=n.getBoundingClientRect(),s=getComputedStyle(n);return Math.abs(r.left)<1 && Math.abs(r.right-innerWidth)<1 && Math.abs(r.bottom-innerHeight)<1 && s.borderTopLeftRadius==='0px';}"""), (width,height,tab)
-                scroll=page.locator('main').evaluate('(el)=>el.scrollTop')
-                assert abs(page.locator('.account-strip').bounding_box()['y']-account_y+scroll)<1
-                if scroll>=page.locator('.account-strip').bounding_box()['height']+12:
-                    assert page.evaluate("""() => document.querySelector('.account-strip').getBoundingClientRect().bottom<=document.querySelector('main').getBoundingClientRect().top+1""")
-                assert page.evaluate("""() => {const r=document.querySelector('#refresh').getBoundingClientRect(),b=document.querySelector('#release').getBoundingClientRect();return r.top>=0 && r.right<=innerWidth && b.right<=r.left+1;}""")
+                assert abs(page.locator('#profileTrigger').bounding_box()['y']-profile_y)<0.5
+                assert page.evaluate("""() => {const r=document.querySelector('#profileTrigger').getBoundingClientRect(),b=document.querySelector('.tm-brand').getBoundingClientRect();return r.top>=0 && r.right<=innerWidth && b.right<=r.left+1;}""")
                 assert abs(page.locator('.executor-top-stack').bounding_box()['y']-top_y)<0.5
                 assert abs(page.locator('.section-tabs').bounding_box()['y']-tabs_y)<0.5
                 nav_y=page.locator('.tm-global').bounding_box()['y']
@@ -74,10 +70,23 @@ def main():
                 assert abs(page.locator('.tm-global').bounding_box()['y']-nav_y)<0.5
                 assert abs(page.locator('.section-tabs').bounding_box()['y']-tabs_y)<0.5
         page.set_viewport_size({'width':390,'height':844})
+        assert page.locator('#profileTrigger').get_attribute('data-state')=='test'
+        assert page.locator('#profileProduct').inner_text()=='CNC'
+        before=len([c for c in calls if c[0]=='POST'])
+        page.locator('#profileTrigger').click();page.locator('#release').get_by_text('TEST MODE',exact=True).wait_for()
+        assert page.locator('#identity').inner_text()=='UDIT'
+        page.keyboard.press('Escape');assert not page.locator('#refresh').is_visible()
+        assert len([c for c in calls if c[0]=='POST'])==before
+        context['mode']='Automatic';context['product']='MTF';context['live']=True
+        page.locator('#profileTrigger').click();page.get_by_role('button',name='Refresh Dashboard',exact=True).click();page.locator('#profileTrigger[data-state=live]').wait_for()
+        assert page.locator('#profileMode').inner_text()=='AUTO' and page.locator('#profileProduct').inner_text()=='MTF'
+        context.update(mode='Manual Approval',product='CNC',live=False)
+        page.locator('#profileTrigger').click();page.get_by_role('button',name='Refresh Dashboard',exact=True).click();page.locator('#profileTrigger[data-state=test]').wait_for()
+        page.locator('#profileTrigger').click();page.get_by_role('button',name='Trading Preferences',exact=True).click();assert page.locator('#setup').is_visible() and not page.locator('#refresh').is_visible()
         page.get_by_role('button',name='Holdings',exact=True).click();page.get_by_text('Strategy 28 · Personal 2',exact=False).wait_for();assert page.locator('img').count()==0
         page.get_by_role('button',name='Tickets',exact=True).click();page.get_by_role('button',name='Approve',exact=True).click();page.get_by_text('Saved. No order submitted.').wait_for();page.wait_for_timeout(150)
         assert ('POST','/api/trinity-executor/approve',{'version':'a'*64}) in calls
-        context['dry']=True;page.get_by_role('button',name='Refresh',exact=True).click();page.wait_for_timeout(150);assert page.get_by_role('button',name='Approve',exact=True).count()==0
+        context['dry']=True;page.locator('#profileTrigger').click();page.get_by_role('button',name='Refresh Dashboard',exact=True).click();page.wait_for_timeout(150);assert page.get_by_role('button',name='Approve',exact=True).count()==0
         page.get_by_role('button',name='Setup',exact=True).click()
         for width in (320,390,430,1366):
             page.set_viewport_size({'width':width,'height':844})
@@ -89,10 +98,10 @@ def main():
                     assert abs(x['y']-y['y'])<0.5 and abs(x['height']-y['height'])<0.5, (width,selector,x,y)
                     assert abs(x['width']-y['width'])<1, (width,selector,x,y)
         page.set_viewport_size({'width':1366,'height':768});assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-        page.get_by_role('button',name='Setup',exact=True).click();page.get_by_role('button',name='Pause',exact=True).click();page.get_by_text('UDIT · Paused · CNC').wait_for()
+        page.get_by_role('button',name='Setup',exact=True).click();page.get_by_role('button',name='Pause',exact=True).click();page.locator('#profileMode').get_by_text('PAUSED',exact=True).wait_for()
         assert not any(path.endswith('/test-dhan') for _,path,_ in calls)
         page.get_by_role('button',name='Test Dhan connection').click();page.get_by_text('Public IP does not match the configured route',exact=False).wait_for()
-        context['foreign']=True;page.get_by_role('button',name='Refresh',exact=True).click();page.get_by_text('Private session unavailable').wait_for();assert page.locator('#holdingRows').inner_text()==''
+        context['foreign']=True;page.locator('#profileTrigger').click();page.get_by_role('button',name='Refresh Dashboard',exact=True).click();page.locator('#profileTrigger[data-state=unknown]').wait_for();page.locator('#profileTrigger').click();page.get_by_text('Private session unavailable').wait_for();assert page.locator('#holdingRows').inner_text()==''
         assert not errors,errors
         assert not any('/orders' in path for _,path,_ in calls)
         browser.close()
