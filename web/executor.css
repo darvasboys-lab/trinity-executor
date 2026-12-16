@@ -26,3 +26,13 @@ footer{text-align:center;padding:14px 0;letter-spacing:.02em;font-weight:var(--w
 article h2{line-height:1.35}article p:not(.note){line-height:1.55}.facts dt,.facts dd{padding-top:10px;padding-bottom:10px}.record p{color:var(--muted);font-size:var(--font-note)}.record button{min-height:44px;text-align:center}button{-webkit-appearance:none;appearance:none}select{line-height:normal}#connection{white-space:pre-line;font-size:var(--font-note);line-height:1.6}#connection:empty,#startingStatus:empty,#pairing:empty{display:none}.full-action{height:auto;min-height:44px}#preferences{margin-bottom:0}.environment-options{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}#ops dd,#routeStatus,#tokenValidTill{overflow-wrap:anywhere}
 
 #overview .facts dt,#overview .facts dd{overflow-wrap:break-word}#overview details{padding-bottom:0}#healthNote{line-height:1.5}
+
+/* Match the main Trinity Momentum mobile navigation dock, while keeping the
+   independent scrolling viewport row (no overlay or duplicate bottom inset). */
+@media(max-width:900px){
+ .tm-global{width:100%;margin:0;gap:0;padding:5px 4px calc(5px + env(safe-area-inset-bottom,0px));border:0;border-top:1px solid #e4e6ec;border-radius:0;background:#fff;box-shadow:0 -6px 22px #11224406}
+ .tm-global a{min-height:52px;padding:7px 0;gap:4px;border-radius:10px;font:600 11px/1.3 system-ui,sans-serif;color:#585e69}
+ .tm-global a svg{width:20px;height:20px;stroke-width:1.9}
+ .tm-global a[aria-current=page]{background:#e3ebe7;color:#174b3c;font-weight:800}
+}
+@media(max-width:340px){.tm-global a{font-size:10px}}

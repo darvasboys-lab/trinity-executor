@@ -49,6 +49,8 @@ def main():
                            foot.top>=main.top-1 && nav.bottom<=innerHeight+1 &&
                            nav.left>=0 && nav.right<=innerWidth+1;
                 }"""), (width,height,tab)
+                if width<=900:
+                    assert page.evaluate("""() => {const n=document.querySelector('.tm-global'),r=n.getBoundingClientRect(),s=getComputedStyle(n);return Math.abs(r.left)<1 && Math.abs(r.right-innerWidth)<1 && Math.abs(r.bottom-innerHeight)<1 && s.borderTopLeftRadius==='0px';}"""), (width,height,tab)
                 nav_y=page.locator('.tm-global').bounding_box()['y']
                 page.locator('main').evaluate('(el)=>el.scrollTop=0')
                 assert abs(page.locator('.tm-global').bounding_box()['y']-nav_y)<0.5
