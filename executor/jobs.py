@@ -33,9 +33,6 @@ def main():
         private_directory(args.root/'data')
         path=args.root/'data'/'scrip_master.csv'
         count=refresh_master(path)
-        if args.managed_master:
-            from .instruments import publish_master_digest
-            publish_master_digest(path)
         print(f'Instrument master updated: {count} symbols')
         return
     def refresh(user):
@@ -1665,9 +1662,6 @@ def production_cli(args):
         try:
             path=args.root/'data'/'scrip_master.csv'
             refresh_master(path)
-            if getattr(args,'managed_master',False):
-                from .instruments import publish_master_digest
-                publish_master_digest(path)
             master_ok=True
         except Exception:results.append({'job':'master','outcome':'FAILED','reason':'Instrument refresh unavailable'})
         for result in results:
