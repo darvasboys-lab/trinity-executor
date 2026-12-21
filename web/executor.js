@@ -20,7 +20,7 @@
  function record(id,title,detail,action){const row=document.createElement('div');row.className='record';const col=document.createElement('div'),b=document.createElement('strong'),p=document.createElement('p');b.textContent=title;p.textContent=detail;col.append(b,p);row.append(col);if(action){const btn=document.createElement('button');btn.textContent=action.label;btn.disabled=busy;btn.addEventListener('click',action.run);row.append(btn);}$(id).append(row);}
  function rows(id,items,fn,empty){clear(id);if(!items||!items.length){record(id,empty,'');return;}items.forEach(fn);}
  function facts(data,id='ops'){clear(id);for(const [k,v] of Object.entries(data)){let a=document.createElement('dt'),b=document.createElement('dd');a.textContent=k;b.textContent=v;$(id).append(a,b);}}
- async function request(path,body,allowFailure=false){const opts={credentials:'same-origin',cache:'no-store',redirect:'error'};if(body!==undefined){opts.method='POST';opts.headers={'Content-Type':'application/json','X-Trinity-CSRF':csrf,'X-Trinity-Action':'executor-v1'};opts.body=JSON.stringify(body);}const res=await fetch(path,opts);if(!res.ok&&!(allowFailure&&res.status===503))throw Error(res.status===401||res.status===403?'Session unavailable. Sign in again.':res.status===409?'Conflict: refresh and verify current settings or holdings.':'Request unavailable ('+res.status+').');return res.json();}
+ async function request(path,body,allowFailure=false){const opts={credentials:'same-origin',cache:'no-store',redirect:'error'};if(body!==undefined){opts.method='POST';opts.headers={'Content-Type':'application/json','X-Trinity-CSRF':csrf,'X-Trinity-Action':'executor-v1'};opts.body=JSON.stringify(body);}const res=await fetch(path,opts);if(!res.ok&&!(allowFailure&&(res.status===503||(allowFailure==='holdings'&&res.status===409))))throw Error(res.status===401||res.status===403?'Session unavailable. Sign in again.':res.status===409?'Conflict: refresh and verify current settings or holdings.':'Request unavailable ('+res.status+').');return res.json();}
  const expiryLabel=v=>v?new Intl.DateTimeFormat('en-IN',{day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit',hour12:true,timeZone:'Asia/Kolkata'}).format(new Date(v)).replace(/\b(am|pm)\b/gi,s=>s.toUpperCase())+' IST':'Not observed';
  function renderProfile(){
  const valid=state&&identity;
@@ -91,7 +91,54 @@
  $('preferences').onsubmit=e=>{e.preventDefault();const body={mode:$('mode').value,product:$('productMode').value||'CNC'};const v=$('capital').value.trim();if(v){if(!/^\d{1,12}(\.\d{1,2})?$/.test(v)){text('notice','Enter valid rupee capital.');return;}const [r,p='']=v.split('.');body.capital_paise=Number(r)*100+Number(p.padEnd(2,'0'));if(!Number.isSafeInteger(body.capital_paise)){text('notice','Capital out of range.');return;}}act('/setup',body);};
  $('credentials').onsubmit=async e=>{e.preventDefault();const credentials={client_id:$('clientId').value};for(const [id,k] of [['token','access_token'],['pin','pin'],['totp','totp_secret'],['proxyUser','proxy_username'],['proxyPassword','proxy_password']])if($(id).value)credentials[k]=$(id).value;const body={credentials};if($('routeMode').value)body.route={mode:$('routeMode').value,expected_ip:$('expectedIp').value.trim(),local_address:$('localAddress').value.trim()||null,proxy_url:$('proxyUrl').value.trim()||null};for(const id of ['clientId','token','pin','totp','proxyUser','proxyPassword'])$(id).value='';await act('/setup',body);};
  $('test').onclick=async()=>{if(!csrf||busy||loading)return;busy=true;try{const result=await request(prefix+'/test-dhan',{},true);if(result.user!==identity)throw Error('Account mismatch.');text('connection',`Connection check: ${result.connected?'Connected':'Not connected'}\nObserved IP: ${show(result.observed_egress)}\nExpected IP: ${show(result.intended_egress)}\nDhan IP registration: ${result.broker_ip_registration_verified===true?'Verified':result.broker_ip_registration_verified===false?'Not verified':'Not verified via API; check Dhan portal'}\nAccount identity: ${result.funds_identity_verified===true?'Verified':result.funds_identity_verified===false?'Not verified':'Not checked'}${result.reason?'\nReason: '+display(result.reason,{egress_mismatch:'Public IP does not match the configured route',account_identity_mismatch:'Dhan account does not match',broker_unavailable:'Dhan is unavailable'}):''}${result.broker_code?' · '+result.broker_code:''}`);}catch(e){text('connection',e.message);}finally{busy=false;await load();}};
- $('fetchHoldings').onclick=async()=>{if(!csrf||busy||loading||state?.dry_run)return;busy=true;starting=null;classifications=Object.create(null);clear('startingRows');$('confirmHoldings').disabled=true;try{const result=await request(prefix+'/starting-holdings/fetch',{});if(result.user!==identity)throw Error('Account mismatch.');starting=result;for(const r of result.rows){const row=document.createElement('div'),label=document.createElement('label'),input=document.createElement('input');label.textContent=r.symbol+' · Total '+r.quantity+' · Strategy quantity (remaining Personal — Do Not Touch)';input.type='number';input.min='0';input.max=String(r.quantity);input.step='1';input.value=String(r.strategy_quantity);classifications[r.symbol]=input;label.append(input);row.append(label);$('startingRows').append(row);}text('startingStatus',result.empty?'No holdings or open positions at Dhan.':'Review strategy-owned quantities.');$('confirmHoldings').textContent=result.empty?'Confirm Empty Portfolio':'Confirm holdings';$('confirmHoldings').disabled=false;}catch(e){text('startingStatus',e.message);}finally{busy=false;}};
- $('confirmHoldings').onclick=async()=>{if(!csrf||busy||loading||!starting||state?.dry_run)return;busy=true;try{const strategy_quantities=Object.create(null);for(const r of starting.rows){const raw=classifications[r.symbol].value;const q=Number(raw);if(!/^\d+$/.test(raw)||!Number.isSafeInteger(q)||q<0||q>r.quantity)throw Error('Invalid strategy quantity.');strategy_quantities[r.symbol]=q;}const result=await request(prefix+'/starting-holdings/confirm',{digest:starting.digest,strategy_quantities,confirm_empty:starting.empty});if(result.user!==identity||result.confirmed!==true)throw Error('Confirmation unavailable.');text('startingStatus','Starting holdings confirmed. No orders submitted.');starting=null;classifications={};clear('startingRows');$('confirmHoldings').disabled=true;}catch(e){text('startingStatus',e.message);}finally{busy=false;await load();}};
+ const holdingsReason=reason=>({
+   position_book_not_flat:'Dhan has same-day trades or carried positions. Starting ownership cannot be confirmed yet. Review the separate broker books below. Manual strategy trades require ownership reconciliation before Executor can use them.',
+   launch_already_recorded:'Starting ownership is already recorded. This is a read-only broker view. Manual strategy trades require ownership reconciliation. No quantities were changed.',
+   route_or_credentials_unavailable:'Dhan route or credentials could not be verified. Use Test Dhan connection, then retry.',
+   account_identity_mismatch:'Dhan returned an unexpected account identity. No holdings are shown.',
+   broker_holdings_unavailable:'Dhan holdings could not be retrieved. Retry the broker check.',
+   broker_positions_unavailable:'Dhan positions could not be retrieved. We cannot confirm ownership without this book.',
+   broker_quantities_unverified:'Dhan returned incomplete or invalid quantity evidence. Confirmation is blocked.',
+   actual_ledger_unavailable:'The existing Trinity portfolio could not be read. Check the portfolio and server health.',
+   instrument_master_unavailable:'Instrument master integrity could not be verified. Ask the operator to check the managed master.',
+   starting_quantities_unverified:'Broker holding quantities or instrument mappings could not be verified. Review before confirming.',
+   holdings_changed:'Holdings changed. Fetch again before confirming.',
+   classification_conflict:'Quantities must match actual Trinity trades and existing ownership. Review before confirming.',
+   private_settings_unavailable:'Private account storage or configuration is unavailable. Retry or check server health.'
+ })[reason]||'Holdings verification unavailable. Retry or check server health.';
+ function displayBrokerBooks(result){
+   const group=(title,items,format)=>{
+     const h=document.createElement('h3');h.textContent=title;$('startingRows').append(h);
+     if(!items.length){const p=document.createElement('p');p.textContent='No rows reported';$('startingRows').append(p);}
+     for(const r of items){const p=document.createElement('p');p.textContent=format(r);$('startingRows').append(p);}
+   };
+   group('Dhan holdings (broker-reported)',result.broker_holdings,r=>r.symbol+' · Total '+show(r.quantity));
+   group('Dhan positions (separate book)',result.broker_positions,r=>r.symbol+' · '+r.product+' · Net '+show(r.net_quantity)+' · Bought '+show(r.day_buy_quantity)+' · Sold '+show(r.day_sell_quantity));
+ }
+ $('fetchHoldings').onclick=async()=>{
+   if(!csrf||busy||loading||state?.dry_run)return;
+   busy=true;starting=null;classifications=Object.create(null);clear('startingRows');$('confirmHoldings').disabled=true;$('confirmHoldings').textContent='Confirm holdings';
+   text('startingStatus','Checking Dhan holdings and positions…');
+   try{
+     const result=await request(prefix+'/starting-holdings/fetch',{},'holdings');
+     if(result.user!==identity)throw Error('Account mismatch.');
+     if(result.confirmation_allowed===false){
+       if(Array.isArray(result.broker_holdings)&&Array.isArray(result.broker_positions))displayBrokerBooks(result);
+       text('startingStatus',holdingsReason(result.reason));
+       return;
+     }
+     if(result.confirmation_allowed!==true||!Array.isArray(result.rows)||!result.digest)throw Error('Holdings verification unavailable.');
+     starting=result;
+     for(const r of result.rows){
+       const row=document.createElement('div'),label=document.createElement('label'),input=document.createElement('input');
+       label.textContent=r.symbol+' · Total '+r.quantity+' · Strategy quantity (remaining Personal — Do Not Touch)';
+       input.type='number';input.min='0';input.max=String(r.quantity);input.step='1';input.value=String(r.strategy_quantity);
+       classifications[r.symbol]=input;label.append(input);row.append(label);$('startingRows').append(row);
+     }
+     text('startingStatus',result.empty?'No holdings or open positions at Dhan.':'Review strategy-owned quantities.');
+     $('confirmHoldings').textContent=result.empty?'Confirm Empty Portfolio':'Confirm holdings';$('confirmHoldings').disabled=false;
+   }catch(e){text('startingStatus',e.message);}finally{busy=false;}
+ };
+ $('confirmHoldings').onclick=async()=>{if(!csrf||busy||loading||!starting||state?.dry_run)return;busy=true;try{const strategy_quantities=Object.create(null);for(const r of starting.rows){const raw=classifications[r.symbol].value;const q=Number(raw);if(!/^\d+$/.test(raw)||!Number.isSafeInteger(q)||q<0||q>r.quantity)throw Error('Invalid strategy quantity.');strategy_quantities[r.symbol]=q;}const result=await request(prefix+'/starting-holdings/confirm',{digest:starting.digest,strategy_quantities,confirm_empty:starting.empty},'holdings');if(result.user!==identity)throw Error('Account mismatch.');if(result.confirmed!==true){starting=null;classifications={};clear('startingRows');$('confirmHoldings').disabled=true;throw Error(holdingsReason(result.reason));}text('startingStatus','Starting holdings confirmed. No orders submitted.');starting=null;classifications={};clear('startingRows');$('confirmHoldings').disabled=true;}catch(e){starting=null;classifications={};clear('startingRows');$('confirmHoldings').disabled=true;text('startingStatus',e.message);}finally{busy=false;await load();}};
  load();setInterval(()=>{if(!document.hidden)load();},30000);
 })();

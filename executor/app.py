@@ -1,5 +1,6 @@
 """Phase 09: private tickets, accounting and operations status; no broker mutation routes."""
 import json
+import logging
 import os
 import sqlite3
 from pathlib import Path
@@ -22,6 +23,13 @@ from .execution import cnc_authorization
 from .jobs import Operations, pairing, TelegramSender
 
 PREFIX = '/api/trinity-executor'
+log = logging.getLogger(__name__)
+
+
+class HoldingsUnavailable(Exception):
+    def __init__(self, reason):
+        self.reason=reason
+        super().__init__(reason)
 
 
 class Credentials(BaseModel):
@@ -278,66 +286,124 @@ def create_app(root: Path | None = None, auth: SessionAuth | None = None, *, clo
         except Exception:
             return JSONResponse({'user': user, 'connected': False, 'reason': 'private_settings_unavailable'}, status_code=503)
 
-    def starting_snapshot(store):
-        from .portfolio import PortfolioJournal, starting_holdings_snapshot
-        from .trinity_source import actual_snapshot, module_at, private
-        from .instruments import parse_master
-        if ledger_loader is not None:
-            ledger=ledger_loader(store.db.parent.name)
-        else:
-            app_path=os.environ.get('TRINITY_EXECUTOR_ACTIVE_APP')
-            accounts=os.environ.get('TRINITY_EXECUTOR_ACCOUNTS')
-            if not app_path or not accounts:
-                raise ValueError('Existing ledger paths required')
-            base=Path(accounts).absolute()
-            user=store.db.parent.name
-            replay=module_at(Path(app_path).resolve(strict=True)/'trinity_ledger.py','executor_web_ledger').replay
-            class ReadOnlyLedger:
-                home=base/user
-                def snapshot(self):
-                    return actual_snapshot(base,user,replay)
-            ledger=ReadOnlyLedger()
-        cfg=credentials(store)
-        route=routed(store,cfg,None)
-        route.observation()  # no broker contact on an unverified egress
-        reader=reader_for_account(store)
-        journal=PortfolioJournal(store,ledger)
-        holdings=reader.holdings()
-        positions=reader.positions()
+    def starting_broker_books(store):
+        # Independent stages, with fixed, non-sensitive diagnostic codes.
+        try:
+            cfg=credentials(store)
+            route=routed(store,cfg,None)
+            route.observation()
+            reader=reader_for_account(store)
+        except Exception:
+            raise HoldingsUnavailable('route_or_credentials_unavailable') from None
+        try:
+            holdings=reader.holdings()
+        except DhanError as exc:
+            reason='account_identity_mismatch' if exc.code=='account_identity_mismatch' else 'broker_holdings_unavailable'
+            raise HoldingsUnavailable(reason) from None
+        except Exception:
+            raise HoldingsUnavailable('broker_holdings_unavailable') from None
+        try:
+            positions=reader.positions()
+        except DhanError as exc:
+            reason='account_identity_mismatch' if exc.code=='account_identity_mismatch' else 'broker_positions_unavailable'
+            raise HoldingsUnavailable(reason) from None
+        except Exception:
+            raise HoldingsUnavailable('broker_positions_unavailable') from None
+        return cfg,holdings,positions
+
+    def starting_snapshot(store, books):
+        from .portfolio import PortfolioJournal, starting_holdings_snapshot, StartingHoldingsBlocked
+        from .trinity_source import actual_snapshot, module_at
+        from .instruments import managed_master
+        cfg,holdings,positions=books
+        try:
+            if ledger_loader is not None:
+                ledger=ledger_loader(store.db.parent.name)
+            else:
+                app_path=os.environ.get('TRINITY_EXECUTOR_ACTIVE_APP')
+                accounts=os.environ.get('TRINITY_EXECUTOR_ACCOUNTS')
+                if not app_path or not accounts:
+                    raise ValueError('Existing ledger paths required')
+                base=Path(accounts).absolute()
+                user=store.db.parent.name
+                replay=module_at(Path(app_path).resolve(strict=True)/'trinity_ledger.py','executor_web_ledger').replay
+                class ReadOnlyLedger:
+                    home=base/user
+                    def snapshot(self):
+                        return actual_snapshot(base,user,replay)
+                ledger=ReadOnlyLedger()
+            journal=PortfolioJournal(store,ledger)
+            ledger.snapshot()  # distinguish an inaccessible ledger from broker evidence
+        except Exception:
+            raise HoldingsUnavailable('actual_ledger_unavailable') from None
         master=None
         if holdings:
-            master_path=store.db.parent.parent.parent/'data'/'scrip_master.csv'
-            private(master_path)
-            master=parse_master(master_path.read_text(encoding='utf-8-sig'))
-        return journal,starting_holdings_snapshot(journal,cfg['client_id'],holdings,positions,master)
+            try:
+                master=managed_master(store.db.parent.parent.parent/'data'/'scrip_master.csv')
+            except Exception:
+                raise HoldingsUnavailable('instrument_master_unavailable') from None
+        try:
+            return journal,starting_holdings_snapshot(journal,cfg['client_id'],holdings,positions,master)
+        except StartingHoldingsBlocked:
+            raise
+        except (ValueError,KeyError,TypeError):
+            raise HoldingsUnavailable('starting_quantities_unverified') from None
+
+    def holdings_failure(user,reason,status=503):
+        # Never echo broker payloads, account IDs, tokens, ledger data or paths.
+        log.warning('Starting holdings request: %s',reason)
+        return JSONResponse({'user':user,'confirmation_allowed':False,'reason':reason},status_code=status)
 
     @app.post(PREFIX + '/starting-holdings/fetch')
     def fetch_starting_holdings(request: Request):
+        from .portfolio import broker_holdings_view
         user,store=account(request,True)
         if dry_run:raise HTTPException(409,'Verification-only account')
         try:
             with store.setup_lock():
-                _,snapshot=starting_snapshot(store)
-            return {'user':user,**snapshot}
+                books=starting_broker_books(store)
+                try:
+                    observed=broker_holdings_view(books[1],books[2])
+                except (ValueError,KeyError,TypeError):
+                    raise HoldingsUnavailable('broker_quantities_unverified') from None
+                with store._connection() as db:
+                    exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owned_lots'").fetchone()
+                    imported=exists and db.execute("SELECT 1 FROM owned_lots WHERE user=? AND kind='IMPORT_MANIFEST'",(user,)).fetchone()
+                # Launch classification is a one-time operation. Viewing Dhan
+                # books after launch or during a trading session never changes it.
+                if not observed['position_book_flat'] or imported:
+                    return {'user':user,**observed,'confirmation_allowed':False,
+                            'reason':'position_book_not_flat' if not observed['position_book_flat'] else 'launch_already_recorded'}
+                _,snapshot=starting_snapshot(store,books)
+            return {'user':user,**snapshot,'confirmation_allowed':True}
+        except HoldingsUnavailable as exc:
+            return holdings_failure(user,exc.reason)
         except Exception:
-            raise HTTPException(503,'Starting holdings or existing ledger unavailable; check route and reviewed master') from None
+            return holdings_failure(user,'private_settings_unavailable')
 
     @app.post(PREFIX + '/starting-holdings/confirm')
     def confirm_starting_holdings(request: Request, body: HoldingsConfirmation):
+        from .portfolio import starting_position_book_flat, StartingHoldingsBlocked
         user,store=account(request,True)
         if dry_run:raise HTTPException(409,'Verification-only account')
         try:
             with store.setup_lock():
-                journal,snapshot=starting_snapshot(store)
+                books=starting_broker_books(store)
+                if not starting_position_book_flat(books[2]):
+                    return holdings_failure(user,'position_book_not_flat',409)
+                journal,snapshot=starting_snapshot(store,books)
                 if snapshot['digest']!=body.digest:
-                    raise HTTPException(409,'Holdings changed; fetch again')
+                    return holdings_failure(user,'holdings_changed',409)
                 journal.confirm_starting_holdings(snapshot,body.strategy_quantities,confirm_empty=body.confirm_empty)
             return {'user':user,'confirmed':True}
-        except HTTPException:raise
+        except StartingHoldingsBlocked:
+            return holdings_failure(user,'position_book_not_flat',409)
+        except HoldingsUnavailable as exc:
+            return holdings_failure(user,exc.reason)
         except (ValueError,KeyError,TypeError):
-            raise HTTPException(409,'Tags must match existing actual strategy ledger. Record any missing actual trades in Trinity, then fetch again.') from None
+            return holdings_failure(user,'classification_conflict',409)
         except Exception:
-            raise HTTPException(503,'Unable to verify starting holdings') from None
+            return holdings_failure(user,'private_settings_unavailable')
 
     @app.get(PREFIX + '/plan')
     def get_plan(request: Request):
