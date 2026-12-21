@@ -118,16 +118,55 @@ def delivery_quantity(row):
     return max(0, settled + min(0, movement) - blocked)
 
 
+class StartingHoldingsBlocked(ValueError):
+    """Expected restriction on launch classification, not a broker outage."""
+    pass
+
+
+def starting_position_book_flat(positions):
+    from .dhan import whole
+    if not isinstance(positions,list):
+        raise ValueError('Broker positions required')
+    flat=True
+    for row in positions:
+        if not isinstance(row,dict) or 'netQty' not in row:
+            raise ValueError('Invalid broker position evidence')
+        quantities=[whole(row.get(k,0),signed=True) for k in
+                    ('netQty','dayBuyQty','daySellQty','carryForwardBuyQty','carryForwardSellQty')]
+        if any(quantities):
+            flat=False
+    return flat
+
+
+def broker_holdings_view(holdings, positions):
+    """Display-only broker observations. Never merge quantities or infer ownership."""
+    from .dhan import whole
+    if not isinstance(holdings,list) or any(not isinstance(r,dict) for r in holdings):
+        raise ValueError('Broker holdings required')
+    flat=starting_position_book_flat(positions)
+    def symbol(row):
+        value=row.get('tradingSymbol')
+        return value if isinstance(value,str) and re.fullmatch(r'[A-Z0-9][A-Z0-9&._-]{0,39}',value) else 'Unidentified instrument'
+    def quantity(row,key,signed=False):
+        return whole(row[key],signed=signed) if key in row else None
+    return {
+        'broker_holdings':[{'symbol':symbol(r),'quantity':quantity(r,'totalQty')} for r in holdings],
+        'broker_positions':[{'symbol':symbol(r),'product':r.get('productType') if r.get('productType') in ('CNC','MTF','INTRADAY','MARGIN','CO','BO') else 'Other',
+                             'net_quantity':quantity(r,'netQty',True),'day_buy_quantity':quantity(r,'dayBuyQty'),
+                             'day_sell_quantity':quantity(r,'daySellQty')} for r in positions],
+        'position_book_flat':flat,
+    }
+
+
 def starting_holdings_snapshot(journal, client_id, holdings, positions, master):
     """Verified broker quantities, not purchase history or a fabricated trade."""
-    from .dhan import whole, normalize_delivery
+    from .dhan import normalize_delivery
     from .instruments import resolve
     if not isinstance(holdings,list) or not isinstance(positions,list):
         raise ValueError('Broker holdings and positions required')
     # Do not treat intraday or carried positions as an empty account.
-    for row in positions:
-        if 'netQty' not in row or any(whole(row.get(k,0),signed=True) for k in ('netQty','dayBuyQty','daySellQty','carryForwardBuyQty','carryForwardSellQty')):
-            raise ValueError('Starting holdings require a flat position book')
+    if not starting_position_book_flat(positions):
+        raise StartingHoldingsBlocked('Starting holdings require a flat position book')
     instruments={}
     for row in holdings:
         symbol=row.get('tradingSymbol')
